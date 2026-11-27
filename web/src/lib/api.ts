@@ -10,6 +10,19 @@ export interface User {
   updated_at: string;
 }
 
+export type ServerConnectionType = "direct" | "cloudflare_tunnel";
+
+/** A Cloudflare Access service token; null removes a stored one, leaving it out keeps it. */
+export interface TunnelTokenInput {
+  client_id: string;
+  client_secret: string;
+}
+
+export interface ServerConnectionInput {
+  connection_type?: ServerConnectionType;
+  tunnel_token?: TunnelTokenInput | null;
+}
+
 export interface Server {
   id: string;
   name: string;
@@ -17,6 +30,8 @@ export interface Server {
   port: number;
   username: string;
   auth_type: "password" | "private_key";
+  connection_type: ServerConnectionType;
+  has_tunnel_token: boolean;
   group_id: string | null;
   sort_order: number;
   created_at: string;
@@ -74,7 +89,7 @@ export interface MeResponse {
   authMode: "access" | "basic" | "onboarding";
 }
 
-export interface CreateServerInput {
+export interface CreateServerInput extends ServerConnectionInput {
   name: string;
   host: string;
   port: number;
@@ -84,7 +99,7 @@ export interface CreateServerInput {
   group_id?: string | null;
 }
 
-export interface CopyServerInput {
+export interface CopyServerInput extends ServerConnectionInput {
   name: string;
   host: string;
   port: number;
@@ -94,7 +109,7 @@ export interface CopyServerInput {
   group_id?: string | null;
 }
 
-export interface UpdateServerInput {
+export interface UpdateServerInput extends ServerConnectionInput {
   name?: string;
   host?: string;
   port?: number;
@@ -128,6 +143,33 @@ export interface UpdateAuthCredentialsInput {
   confirmPassword?: string;
 }
 
+export interface McpServerChoice {
+  id: string;
+  name: string;
+  identityVersion: string;
+}
+
+export interface McpTokenInfo {
+  id: string;
+  createdAt: string;
+}
+
+export interface McpAccessState {
+  revision: number;
+  availableServers: McpServerChoice[];
+  authorizedServerIds: string[];
+  tokens: McpTokenInfo[];
+  recentCalls: Array<{ at: string; target: string | null; result: "listed" }>;
+}
+
+export class ApiResponseError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     ...init,
@@ -141,13 +183,29 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const body = (await response.json().catch(() => null)) as {
       error?: string;
     } | null;
-    throw new Error(body?.error ?? `Request failed (${response.status})`);
+    throw new ApiResponseError(response.status, body?.error ?? `Request failed (${response.status})`);
   }
 
   return response.json() as Promise<T>;
 }
 
 export const api = {
+  getMcpAccess: (signal: AbortSignal) =>
+    request<McpAccessState>("/api/v1/mcp-access/state", { signal, cache: "no-store" }),
+  replaceMcpAuthorization: (revision: number, servers: Pick<McpServerChoice, "id" | "identityVersion">[]) =>
+    request<{ ok: true }>("/api/v1/mcp-access/authorization", {
+      method: "PUT",
+      body: JSON.stringify({ revision, servers }),
+    }),
+  endMcpAuthorization: () =>
+    request<{ ok: true }>("/api/v1/mcp-access/authorization", { method: "DELETE" }),
+  issueMcpToken: () =>
+    request<McpTokenInfo & { token: string }>("/api/v1/mcp-access/tokens", {
+      method: "POST",
+      body: "{}",
+    }),
+  revokeMcpToken: (id: string) =>
+    request<{ ok: true }>(`/api/v1/mcp-access/tokens/${encodeURIComponent(id)}`, { method: "DELETE" }),
   getMe: () => request<MeResponse>("/api/v1/me"),
   getAiSettings: () =>
     request<{ settings: AiSettings }>("/api/v1/me/ai-settings"),
