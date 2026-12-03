@@ -37,16 +37,24 @@ import {
   getMacAlgorithmsForCipher,
   getMacSpec,
   KEX_ALGORITHM_ECDH_NISTP256,
+  KEX_ALGORITHM_MLKEM768X25519_SHA256,
   isCurve25519KEXAlgorithm
 } from './algorithms';
 import { ECDHKeyExchange } from './kex-ecdh';
 import { Curve25519KeyExchange, Curve25519KeyPair } from './kex-curve25519';
+import {
+  buildMlKem768X25519Init,
+  computeMlKem768X25519Secret,
+  parseMlKem768X25519Reply,
+  startMlKem768X25519,
+  type MlKem768X25519State,
+} from './kex-mlkem768x25519';
 import { KeyDerivation } from './keys';
 import { SSHAESCTRCipher, SSHAESGCMCipher, SSHHMAC } from './crypto';
 import { SSHAuth } from './auth';
 import { SSHChannel, type ChannelDataChunk } from './channel';
 import { SFTPHandler } from './sftp-handler';
-import { readUint32 } from './utils';
+import { concat, encodeString, encodeUint32, readUint32 } from './utils';
 import { ExecResult } from '../lib/server-status';
 import { extractAndStripOsc7, stripShellSetupEcho, SHELL_CWD_SETUP } from '../lib/terminal-cwd';
 
@@ -110,6 +118,7 @@ export class SSHSession {
   private negotiatedKexAlgorithm: string | null = null;
   private ecdhKeyPair: CryptoKeyPair | null = null;
   private curve25519KeyPair: Curve25519KeyPair | null = null;
+  private hybridKexState: MlKem768X25519State | null = null;
   private kexRawPublicKey: Uint8Array | null = null;
 
   private state: 'connecting' | 'version' | 'kex' | 'auth' | 'shell' | 'shell-requested' | 'ready'
@@ -329,7 +338,9 @@ export class SSHSession {
         } else {
           const result = await reader.read();
           if (result.done) {
-            this.sendError('SSH 服务器断开连接 (Socket closed by remote)');
+            this.sendError(this.isHybridKexInProgress()
+              ? 'SSH 混合密钥交换失败：服务器断开连接'
+              : 'SSH 服务器断开连接 (Socket closed by remote)');
             this.close();
             break;
           }
@@ -418,7 +429,11 @@ export class SSHSession {
     }
 
     let kexInit: Uint8Array;
-    if (isCurve25519KEXAlgorithm(this.negotiatedKexAlgorithm)) {
+    if (this.negotiatedKexAlgorithm === KEX_ALGORITHM_MLKEM768X25519_SHA256) {
+      this.hybridKexState = await startMlKem768X25519();
+      this.kexRawPublicKey = this.hybridKexState.clientPublic;
+      kexInit = buildMlKem768X25519Init(this.hybridKexState);
+    } else if (isCurve25519KEXAlgorithm(this.negotiatedKexAlgorithm)) {
       this.curve25519KeyPair = await Curve25519KeyExchange.generateKeyPair();
       this.ecdhKeyPair = null;
       this.kexRawPublicKey = await Curve25519KeyExchange.exportRawPublicKey(this.curve25519KeyPair);
@@ -532,8 +547,13 @@ export class SSHSession {
 
     // Transport-level messages handled regardless of state
     if (msgType === SSH_MSG_DISCONNECT) {
-      this.sendStatus('服务器断开连接');
-      this.close(true);
+      if (this.isHybridKexInProgress()) {
+        this.sendError('SSH 混合密钥交换失败：服务器中止握手');
+        this.close();
+      } else {
+        this.sendStatus('服务器断开连接');
+        this.close(true);
+      }
       return;
     }
     if (msgType === SSH_MSG_IGNORE || msgType === SSH_MSG_DEBUG || msgType === SSH_MSG_UNIMPLEMENTED) {
@@ -648,10 +668,18 @@ export class SSHSession {
     }, 25000);
   }
 
+  private isHybridKexInProgress(): boolean {
+    return this.state === 'kex' && this.negotiatedKexAlgorithm === KEX_ALGORITHM_MLKEM768X25519_SHA256;
+  }
+
   private async handleKEXPacket(msgType: number, payload: Uint8Array): Promise<void> {
     this.sendDebug(`handleKEXPacket: msgType=${msgType}`);
     switch (msgType) {
       case SSH_MSG_KEXINIT: {
+        if (this.isHybridKexInProgress()) {
+          await this.disconnectHybridKex(new Error('Unexpected KEXINIT during hybrid key exchange'));
+          break;
+        }
         this.kexInitRemote = payload;
         this.sendDebug('Received KEXINIT from server');
         try {
@@ -670,18 +698,34 @@ export class SSHSession {
           await this.sendKEXECDHInit();
         } catch (e) {
           const errMsg = e instanceof Error ? e.message : String(e);
-          this.sendError('算法协商失败: ' + errMsg);
-          this.close();
+          if (this.isHybridKexInProgress()) {
+            await this.disconnectHybridKex(e);
+          } else {
+            this.sendError('算法协商失败: ' + errMsg);
+            this.close();
+          }
         }
         break;
       }
 
       case SSH_MSG_KEX_ECDH_REPLY:
         this.sendDebug('Received ECDH_REPLY');
-        await this.handleECDHReply(payload);
+        if (this.negotiatedKexAlgorithm === KEX_ALGORITHM_MLKEM768X25519_SHA256) {
+          try {
+            await this.handleECDHReply(payload);
+          } catch (error) {
+            await this.disconnectHybridKex(error);
+          }
+        } else {
+          await this.handleECDHReply(payload);
+        }
         break;
 
       case SSH_MSG_NEWKEYS: {
+        if (this.negotiatedKexAlgorithm === KEX_ALGORITHM_MLKEM768X25519_SHA256 && !this.derivedKeys) {
+          await this.disconnectHybridKex(new Error('NEWKEYS received before hybrid key exchange completed'));
+          break;
+        }
         this.sendDebug(`Received NEWKEYS, seqNumSend=${this.seqNumSend}`);
         const newKeys = new Uint8Array([SSH_MSG_NEWKEYS]);
         const packet = await SSHPacketBuilder.build(
@@ -716,10 +760,27 @@ export class SSHSession {
     }
   }
 
+  private async disconnectHybridKex(error: unknown): Promise<void> {
+    const message = error instanceof Error ? error.message : String(error);
+    this.sendError('SSH 混合密钥交换失败: ' + message);
+    try {
+      // RFC 4253 §11.1 / RFC 10042 §2.1: SSH_DISCONNECT_KEY_EXCHANGE_FAILED.
+      const payload = concat(new Uint8Array([SSH_MSG_DISCONNECT]), encodeUint32(3),
+        encodeString('Hybrid key exchange failed'), encodeString(''));
+      await this.writeSocket(await SSHPacketBuilder.build(payload, 8, null, this.seqNumSend++));
+    } catch {
+      // The peer may already have closed its socket.
+    } finally {
+      this.close();
+    }
+  }
+
   private async handleECDHReply(payload: Uint8Array): Promise<void> {
     this.sendDebug('Parsing ECDH_REPLY...');
-    const { hostKey, serverRawPublicKey, signature } =
-      ECDHKeyExchange.parseReply(payload);
+    const hybrid = this.negotiatedKexAlgorithm === KEX_ALGORITHM_MLKEM768X25519_SHA256;
+    const { hostKey, serverRawPublicKey, signature } = hybrid
+      ? parseMlKem768X25519Reply(payload)
+      : ECDHKeyExchange.parseReply(payload);
     this.sendDebug(`ECDH_REPLY parsed: hostKey=${hostKey.length}, serverPubKey=${serverRawPublicKey.length}, sig=${signature.length}`);
 
     if (!this.negotiatedKexAlgorithm || !this.kexRawPublicKey) {
@@ -727,7 +788,12 @@ export class SSHSession {
     }
 
     let sharedSecret: Uint8Array;
-    if (isCurve25519KEXAlgorithm(this.negotiatedKexAlgorithm)) {
+    if (hybrid) {
+      const state = this.hybridKexState;
+      this.hybridKexState = null;
+      if (!state) throw new Error('Hybrid KEX key pair not initialized');
+      sharedSecret = await computeMlKem768X25519Secret(state, serverRawPublicKey);
+    } else if (isCurve25519KEXAlgorithm(this.negotiatedKexAlgorithm)) {
       if (!this.curve25519KeyPair) {
         throw new Error('Curve25519 key pair not initialized');
       }
@@ -748,7 +814,8 @@ export class SSHSession {
     }
     this.sendDebug(`Shared secret: ${sharedSecret.length} bytes`);
 
-    const H = isCurve25519KEXAlgorithm(this.negotiatedKexAlgorithm)
+    // The exchange-hash framing is shared; hybrid K is already SSH-string encoded.
+    const H = (hybrid || isCurve25519KEXAlgorithm(this.negotiatedKexAlgorithm))
       ? await Curve25519KeyExchange.computeExchangeHash(
           this.transport.getLocalVersion(),
           this.transport.getRemoteVersion(),
@@ -1100,6 +1167,13 @@ export class SSHSession {
         break;
 
       case SSH_MSG_USERAUTH_SUCCESS:
+        if (this.negotiatedKexAlgorithm) {
+          try {
+            this.ws.send(JSON.stringify({ type: 'ssh_kex', algorithm: this.negotiatedKexAlgorithm }));
+          } catch {
+            // The WebSocket may already be closed.
+          }
+        }
         if (this.execOnly) {
           this.state = 'ready';
           this.startKeepalive();
@@ -1888,6 +1962,7 @@ export class SSHSession {
 
   close(normal: boolean = false): void {
     this.state = 'connecting';
+    this.hybridKexState = null;
     if (this.keepaliveInterval) {
       clearInterval(this.keepaliveInterval);
       this.keepaliveInterval = null;
