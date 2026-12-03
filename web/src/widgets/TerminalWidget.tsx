@@ -77,8 +77,7 @@ function parseControlMessage(
   data: string,
   t: (key: string) => string,
 ): {
-  kind: "ignore" | "error" | "ready" | "kex";
-  algorithm?: string;
+  kind: "ignore" | "error" | "ready";
   message?: string;
   authFailed?: boolean;
 } | null {
@@ -88,14 +87,7 @@ function parseControlMessage(
       type?: string;
       code?: string;
       message?: string;
-      algorithm?: string;
     };
-    if (parsed.type === "ssh_kex") {
-      return ["mlkem768x25519-sha256", "curve25519-sha256", "ecdh-sha2-nistp256"]
-        .some((name) => name === parsed.algorithm)
-        ? { kind: "kex", algorithm: parsed.algorithm }
-        : { kind: "ignore" };
-    }
     if (parsed.type === "error") {
       return {
         kind: "error",
@@ -141,7 +133,6 @@ function SessionPane({
   const containerRef = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<Terminal | null>(null);
   const [terminalInstance, setTerminalInstance] = useState<Terminal | null>(null);
-  const [kexAlgorithm, setKexAlgorithm] = useState<string | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const runCommandRef = useRef<(command: string) => boolean>(() => false);
@@ -270,7 +261,6 @@ function SessionPane({
 
     let disposed = false;
     let closeReason: SessionCloseReason | undefined;
-    setKexAlgorithm(null);
 
     const sendResize = () => {
       const fitAddon = fitAddonRef.current;
@@ -333,11 +323,9 @@ function SessionPane({
     };
 
     let ready = false;
-    let kexReceived = false;
     ws.onmessage = (event) => {
       void (async () => {
         const data = await decodeWsPayload(event.data);
-        if (disposed) return;
         if (data.startsWith("{")) {
           try {
             const parsed = JSON.parse(data) as {
@@ -357,14 +345,6 @@ function SessionPane({
         }
         const control = parseControlMessage(data, t);
         if (control) {
-          // The Worker reports KEX before the terminal opens; later shell output cannot replace it.
-          if (control.kind === "kex") {
-            if (!ready && !kexReceived && control.algorithm) {
-              kexReceived = true;
-              setKexAlgorithm(control.algorithm);
-            }
-            return;
-          }
           if (control.kind === "error") {
             onStatusChangeRef.current("error");
             terminal.writeln(`\r\n${control.message ?? t("session.connectFailed")}`);
@@ -519,20 +499,11 @@ function SessionPane({
     <div
       ref={hostRef}
       className={cn(
-        "terminal-widget-host absolute inset-0 flex flex-col overflow-hidden p-1",
+        "terminal-widget-host absolute inset-0 overflow-hidden p-1",
         !active && "invisible pointer-events-none",
       )}
     >
-      {kexAlgorithm && (
-        <div
-          className="shrink-0 truncate px-1 pb-1 text-xs text-[var(--color-muted-foreground)]"
-          title={kexAlgorithm}
-        >
-          {t(kexAlgorithm === "mlkem768x25519-sha256" ? "session.hybridKex" : "session.classicalKex")}
-          {": "}<code>{kexAlgorithm}</code>
-        </div>
-      )}
-      <div ref={containerRef} className="min-h-0 w-full flex-1" />
+      <div ref={containerRef} className="h-full w-full" />
       {active && partial.length > 0 && suggestions.length > 0 && (
         <TerminalGhostSuggestion
           activeIndex={activeSuggestionIndex}

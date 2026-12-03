@@ -1167,13 +1167,6 @@ export class SSHSession {
         break;
 
       case SSH_MSG_USERAUTH_SUCCESS:
-        if (this.negotiatedKexAlgorithm) {
-          try {
-            this.ws.send(JSON.stringify({ type: 'ssh_kex', algorithm: this.negotiatedKexAlgorithm }));
-          } catch {
-            // The WebSocket may already be closed.
-          }
-        }
         if (this.execOnly) {
           this.state = 'ready';
           this.startKeepalive();

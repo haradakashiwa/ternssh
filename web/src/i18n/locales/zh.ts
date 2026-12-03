@@ -201,8 +201,6 @@ export const zh = {
     disconnected: "连接已断开。",
     wsFailed: "WebSocket 连接失败。",
     connectFailed: "连接失败",
-    hybridKex: "后量子混合密钥交换",
-    classicalKex: "传统密钥交换",
     passwordIncorrect: "SSH 密码错误，请检查服务器配置中的密码。",
     publicKeyAuthFailed: "SSH 私钥认证失败，请检查服务器配置中的私钥。",
     authFailed: "SSH 认证失败，请检查用户名、密码或私钥。",

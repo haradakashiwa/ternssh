@@ -210,8 +210,6 @@ export const en: Messages = {
     disconnected: "Connection closed.",
     wsFailed: "WebSocket connection failed.",
     connectFailed: "Connection failed",
-    hybridKex: "Post-quantum hybrid key exchange",
-    classicalKex: "Classical key exchange",
     passwordIncorrect:
       "Incorrect SSH password. Check the password saved for this server.",
     publicKeyAuthFailed:
