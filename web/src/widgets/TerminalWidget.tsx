@@ -21,6 +21,7 @@ import {
   registerSessionStatusTransport,
 } from "@/lib/session-status-bridge";
 import { registerTerminalRunner } from "@/lib/terminal-bridge";
+import { parseSshConnectionDetails, type SshConnectionDetails } from "@/lib/ssh-connection-details";
 import {
   clearTerminalCwd,
   setTerminalCwd,
@@ -80,6 +81,7 @@ function parseControlMessage(
   kind: "ignore" | "error" | "ready";
   message?: string;
   authFailed?: boolean;
+  sshDetails?: SshConnectionDetails;
 } | null {
   if (!data.startsWith("{")) return null;
   try {
@@ -87,6 +89,7 @@ function parseControlMessage(
       type?: string;
       code?: string;
       message?: string;
+      sshDetails?: unknown;
     };
     if (parsed.type === "error") {
       return {
@@ -102,7 +105,7 @@ function parseControlMessage(
         parsed.message?.includes("认证成功") ||
         parsed.message?.includes("authenticated"))
     ) {
-      return { kind: "ready" };
+      return { kind: "ready", sshDetails: parseSshConnectionDetails(parsed.sshDetails) };
     }
     return { kind: "ignore" };
   } catch {
@@ -113,7 +116,7 @@ function parseControlMessage(
 interface SessionPaneProps {
   session: ServerSession;
   active: boolean;
-  onStatusChange: (status: ServerSession["status"]) => void;
+  onStatusChange: (status: ServerSession["status"], sshDetails?: SshConnectionDetails) => void;
   onClosed: (reason?: SessionCloseReason) => void;
   t: (key: string, params?: Record<string, string | number>) => string;
   xtermTheme: XtermTerminalTheme;
@@ -326,6 +329,7 @@ function SessionPane({
     ws.onmessage = (event) => {
       void (async () => {
         const data = await decodeWsPayload(event.data);
+        if (disposed || ws.readyState !== WebSocket.OPEN) return;
         if (data.startsWith("{")) {
           try {
             const parsed = JSON.parse(data) as {
@@ -355,7 +359,7 @@ function SessionPane({
           }
           if (control.kind === "ready" && !ready) {
             ready = true;
-            onStatusChangeRef.current("open");
+            onStatusChangeRef.current("open", control.sshDetails);
             terminal.reset();
             draftRef.current = "";
             sendResize();
@@ -654,8 +658,8 @@ export function TerminalWidget({
             session={session}
             t={t}
             onClosed={(reason) => onSessionClosed(session.sessionId, reason)}
-            onStatusChange={(status) =>
-              onSessionStatusChange(session.sessionId, status)
+            onStatusChange={(status, sshDetails) =>
+              onSessionStatusChange(session.sessionId, status, sshDetails)
             }
           />
         ))}

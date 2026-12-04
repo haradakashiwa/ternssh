@@ -28,7 +28,7 @@ export class SSHAuth {
     privateKeyPEM: string,
     sessionID: Uint8Array,
     passphrase?: string,
-  ): Promise<Uint8Array> {
+  ): Promise<{ payload: Uint8Array; signatureAlgorithm: string }> {
     const key = await parsePrivateKey(privateKeyPEM, passphrase);
 
     const requestBody = concat(
@@ -44,7 +44,10 @@ export class SSHAuth {
     const dataToSign = concat(encodeString(sessionID), requestBody);
     const signatureBlob = await key.sign(dataToSign);
 
-    return concat(requestBody, encodeString(signatureBlob));
+    return {
+      payload: concat(requestBody, encodeString(signatureBlob)),
+      signatureAlgorithm: key.algorithm,
+    };
   }
 
   static handleResponse(payload: Uint8Array): AuthResult {
