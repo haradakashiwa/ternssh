@@ -18,6 +18,7 @@ export interface ServerRecord {
   username: string;
   auth_type: "password" | "private_key";
   credential_ref: string;
+  host_fingerprint: string | null;
   connection_type: ServerConnectionType;
   tunnel_credential_ref: string | null;
   group_id: string | null;

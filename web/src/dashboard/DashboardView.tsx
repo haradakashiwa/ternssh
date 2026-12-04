@@ -385,7 +385,7 @@ export function DashboardView() {
       const session = sessionsRef.current[sessionId];
       if (!session) return;
       if (manualDisconnectServersRef.current.has(session.serverId)) return;
-      if (reason === "auth_failed") {
+      if (reason === "auth_failed" || reason === "host_trust") {
         clearReconnectState(session.serverId);
         return;
       }

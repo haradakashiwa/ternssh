@@ -189,6 +189,18 @@ export const zh = {
     sessionCount: "{count} 个会话",
     leavePageWarning: "仍有 SSH 会话连接中，离开页面将断开连接。",
   },
+  hostTrust: {
+    first: "核对 SSH 主机密钥",
+    changed: "主机密钥已变更",
+    server: "服务器",
+    algorithm: "主机签名",
+    previous: "已信任的指纹",
+    received: "本次连接的指纹",
+    instruction: "请通过服务器控制台或管理员核对完整指纹。只有确认这是你要连接的服务器时，才接收新密钥。",
+    confirm: "确认接收新密钥",
+    signatureFailed: "主机签名验证失败，连接已断开。",
+    failed: "本次核对已失效或保存失败，请重新连接后核对。",
+  },
   session: {
     connecting: "连接中",
     open: "已连接",

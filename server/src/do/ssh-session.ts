@@ -26,6 +26,16 @@ interface SessionRow {
   status: string;
 }
 
+interface HostTrustChallenge {
+  token: string;
+  fingerprint: string;
+  previous: string | null;
+  expires: number;
+  host: string;
+  port: number;
+  connectionType: string;
+}
+
 interface StatusSubscription {
   pollIntervalMs: number;
   processLimit: number;
@@ -78,6 +88,11 @@ export class SshSession extends DurableObject<Env> {
       return new Response("Session not found", { status: 404 });
     }
 
+    if (parsed.channel === "host-key") {
+      if (request.method !== "POST") return new Response(null, { status: 405 });
+      return this.confirmHostTrust(session, request);
+    }
+
     if (parsed.channel === "status") {
       return this.handleStatus(session, request);
     }
@@ -118,10 +133,46 @@ export class SshSession extends DurableObject<Env> {
 
     this.activeSession = session;
     queueMicrotask(() => {
-      void this.startTerminal(serverWs, config);
+      void this.startTerminal(serverWs, config, async (fingerprint) => {
+        const token = crypto.randomUUID();
+        await this.ctx.storage.put<HostTrustChallenge>("host-trust", {
+          token, fingerprint, previous: config.expectedFingerprint ?? null,
+          expires: Date.now() + 5 * 60_000,
+          host: serverRecord.host, port: serverRecord.port,
+          connectionType: serverRecord.connection_type,
+        });
+        return token;
+      });
     });
 
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  private async confirmHostTrust(session: SessionRow, request: Request): Promise<Response> {
+    const body = await request.json<{ token?: string; fingerprint?: string }>().catch(() => null);
+    const challenge = await this.ctx.storage.get<HostTrustChallenge>("host-trust");
+    if (!challenge || challenge.expires <= Date.now() || body?.token !== challenge.token ||
+        body.fingerprint !== challenge.fingerprint) {
+      return Response.json({ error: "Host key confirmation is invalid or expired. Reconnect and check again." }, { status: 409 });
+    }
+    const consumed = await this.ctx.storage.transaction(async (tx) => {
+      const current = await tx.get<HostTrustChallenge>("host-trust");
+      if (current?.token !== challenge.token || current.expires <= Date.now()) return false;
+      await tx.delete("host-trust");
+      return true;
+    });
+    if (!consumed) return Response.json({ error: "Host key confirmation expired. Reconnect and check again." }, { status: 409 });
+    const result = await this.env.DB.prepare(
+      `UPDATE servers SET host_fingerprint = ?
+       WHERE id = ? AND user_id = ? AND host = ? AND port = ?
+         AND connection_type = ? AND host_fingerprint IS ?`,
+    ).bind(challenge.fingerprint, session.server_id, session.user_id, challenge.host,
+      challenge.port, challenge.connectionType, challenge.previous).run();
+    // Compare-and-set prevents stale challenges and duplicate submissions from overwriting trust.
+    if (result.meta.changes !== 1) {
+      return Response.json({ error: "Server or trusted host key changed. Reconnect and check again." }, { status: 409 });
+    }
+    return Response.json({ ok: true });
   }
 
   async alarm(): Promise<void> {
@@ -613,6 +664,7 @@ export class SshSession extends DurableObject<Env> {
   private async startTerminal(
     ws: WebSocket,
     config: SSHConnectionConfig,
+    requestHostTrust: (fingerprint: string, algorithm: string) => Promise<string>,
   ): Promise<void> {
     this.terminalWs = ws;
     this.lastNetSample = null;
@@ -624,7 +676,7 @@ export class SshSession extends DurableObject<Env> {
     this.closeStatusSession(true);
 
     try {
-      await this.ensureSshSession(ws, config);
+      await this.ensureSshSession(ws, config, requestHostTrust);
       await this.bootstrapping;
     } catch (error) {
       const message =
@@ -681,6 +733,7 @@ export class SshSession extends DurableObject<Env> {
   private async ensureSshSession(
     ws: WebSocket,
     config: SSHConnectionConfig,
+    requestHostTrust: (fingerprint: string, algorithm: string) => Promise<string>,
   ): Promise<void> {
     if (this.sshSession && this.bootstrapping) {
       await this.bootstrapping;
@@ -693,7 +746,7 @@ export class SshSession extends DurableObject<Env> {
       const socket = await connectToServer(config);
 
       this.connectionConfig = config;
-      const session = new SSHSession(ws, socket, config, false, false);
+      const session = new SSHSession(ws, socket, config, true, false, undefined, false, requestHostTrust);
       this.sshSession = session;
       await session.startHandshake();
     })();
@@ -705,8 +758,10 @@ export class SshSession extends DurableObject<Env> {
 
 function parseRequestUrl(
   url: string,
-): { sessionId: string; channel: "terminal" | "sftp" | "status" } | null {
+): { sessionId: string; channel: "terminal" | "sftp" | "status" | "host-key" } | null {
   const pathname = new URL(url).pathname;
+  const trustMatch = pathname.match(/\/sessions\/([^/]+)\/host-key$/);
+  if (trustMatch?.[1]) return { sessionId: trustMatch[1], channel: "host-key" };
   const statusMatch = pathname.match(/\/sessions\/([^/]+)\/status$/);
   if (statusMatch?.[1]) {
     return { sessionId: statusMatch[1], channel: "status" };
