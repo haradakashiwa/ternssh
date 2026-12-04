@@ -5,6 +5,7 @@ import {
   SUPPORTED_MAC_ALGORITHMS
 } from './algorithms';
 import { concat } from './utils';
+import { HYBRID_HOST_KEY_ALGORITHM } from './host-signature';
 
 export class KEXInitBuilder {
   static build(): Uint8Array {
@@ -18,7 +19,7 @@ export class KEXInitBuilder {
 
     const algorithmLists = [
       SUPPORTED_KEX_ALGORITHMS.join(','),
-      'ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512,rsa-sha2-256,ssh-rsa',
+      HYBRID_HOST_KEY_ALGORITHM + ',ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512,rsa-sha2-256,ssh-rsa',
       SUPPORTED_ENCRYPTION_ALGORITHMS.join(','),
       SUPPORTED_ENCRYPTION_ALGORITHMS.join(','),
       SUPPORTED_MAC_ALGORITHMS.join(','),

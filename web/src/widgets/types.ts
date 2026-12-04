@@ -38,7 +38,7 @@ export interface ServerListWidgetProps extends WidgetProps {
   onExpandedChange: Dispatch<SetStateAction<Set<string>>>;
 }
 
-export type SessionCloseReason = "auth_failed" | "disconnected";
+export type SessionCloseReason = "auth_failed" | "disconnected" | "host_trust";
 
 export interface TerminalWidgetProps {
   /** Tabs for the active server only. */

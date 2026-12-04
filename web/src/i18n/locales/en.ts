@@ -197,6 +197,18 @@ export const en: Messages = {
     leavePageWarning:
       "Active SSH sessions will be disconnected if you leave this page.",
   },
+  hostTrust: {
+    first: "Verify SSH host key",
+    changed: "SSH host key has changed",
+    server: "Server",
+    algorithm: "Host signature",
+    previous: "Trusted fingerprint",
+    received: "Fingerprint received",
+    instruction: "Verify the full fingerprint using the server console or with your administrator before accepting the new key.",
+    confirm: "Accept new host key",
+    signatureFailed: "Host signature verification failed. The connection was closed.",
+    failed: "Confirmation expired or could not be saved. Reconnect and verify again.",
+  },
   session: {
     connecting: "Connecting",
     open: "Connected",

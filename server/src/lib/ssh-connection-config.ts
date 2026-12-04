@@ -22,6 +22,7 @@ export function buildSSHConnectionConfig(
       authMethod: "password",
       cols: 120,
       rows: 40,
+      expectedFingerprint: serverRecord.host_fingerprint ?? undefined,
       tunnel,
     };
   }
@@ -37,6 +38,7 @@ export function buildSSHConnectionConfig(
     privateKeyPassphrase: parsed.passphrase,
     cols: 120,
     rows: 40,
+    expectedFingerprint: serverRecord.host_fingerprint ?? undefined,
     tunnel,
   };
 }

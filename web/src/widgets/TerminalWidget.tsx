@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { HostTrustDialog, parseHostTrustChallenge, type HostTrustChallenge } from "./HostTrustDialog";
 import { Plus, X } from "lucide-react";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
@@ -59,6 +60,8 @@ function resolveSessionError(
       return t("session.passwordIncorrect");
     case "ssh_publickey_rejected":
       return t("session.publicKeyAuthFailed");
+    case "ssh_host_signature_failed":
+      return t("hostTrust.signatureFailed");
     case "ssh_auth_failed":
       return t("session.authFailed");
     default:
@@ -70,7 +73,7 @@ function isAuthFailureCode(code: string | undefined): boolean {
   return (
     code === "ssh_password_rejected" ||
     code === "ssh_publickey_rejected" ||
-    code === "ssh_auth_failed"
+    code === "ssh_auth_failed" || code === "ssh_host_signature_failed"
   );
 }
 
@@ -118,6 +121,7 @@ interface SessionPaneProps {
   active: boolean;
   onStatusChange: (status: ServerSession["status"], sshDetails?: SshConnectionDetails) => void;
   onClosed: (reason?: SessionCloseReason) => void;
+  onHostTrustSaved: () => void;
   t: (key: string, params?: Record<string, string | number>) => string;
   xtermTheme: XtermTerminalTheme;
   fontSize: number;
@@ -128,10 +132,12 @@ function SessionPane({
   active,
   onStatusChange,
   onClosed,
+  onHostTrustSaved,
   t,
   xtermTheme,
   fontSize,
 }: SessionPaneProps) {
+  const [hostTrust, setHostTrust] = useState<HostTrustChallenge | null>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<Terminal | null>(null);
@@ -264,6 +270,7 @@ function SessionPane({
 
     let disposed = false;
     let closeReason: SessionCloseReason | undefined;
+    let socketClosed = false;
 
     const sendResize = () => {
       const fitAddon = fitAddonRef.current;
@@ -311,16 +318,17 @@ function SessionPane({
     );
 
     ws.onclose = () => {
+      socketClosed = true;
       if (disposed) return;
-      if (closeReason !== "auth_failed") {
+      if (closeReason === undefined) {
         terminal.writeln(`\r\n${t("session.disconnected")}`);
       }
-      onStatusChangeRef.current(closeReason === "auth_failed" ? "error" : "closed");
+      onStatusChangeRef.current(closeReason ? "error" : "closed");
       onClosedRef.current(closeReason);
     };
 
     ws.onerror = () => {
-      if (disposed || closeReason === "auth_failed") return;
+      if (disposed || closeReason) return;
       onStatusChangeRef.current("error");
       terminal.writeln(`\r\n${t("session.wsFailed")}`);
     };
@@ -328,8 +336,17 @@ function SessionPane({
     let ready = false;
     ws.onmessage = (event) => {
       void (async () => {
-        const data = await decodeWsPayload(event.data);
-        if (disposed || ws.readyState !== WebSocket.OPEN) return;
+        const data = typeof event.data === "string" ? event.data : await decodeWsPayload(event.data);
+        if (disposed || socketClosed) return;
+        if (!ready && data.startsWith("{")) {
+          const challenge = parseHostTrustChallenge(data);
+          if (challenge) {
+            closeReason = "host_trust";
+            setHostTrust(challenge);
+            onStatusChangeRef.current("error");
+            return;
+          }
+        }
         if (data.startsWith("{")) {
           try {
             const parsed = JSON.parse(data) as {
@@ -508,6 +525,10 @@ function SessionPane({
       )}
     >
       <div ref={containerRef} className="h-full w-full" />
+      {active && hostTrust && (
+        <HostTrustDialog sessionId={session.sessionId} challenge={hostTrust}
+          onCancel={() => setHostTrust(null)} onSaved={onHostTrustSaved} />
+      )}
       {active && partial.length > 0 && suggestions.length > 0 && (
         <TerminalGhostSuggestion
           activeIndex={activeSuggestionIndex}
@@ -658,6 +679,7 @@ export function TerminalWidget({
             session={session}
             t={t}
             onClosed={(reason) => onSessionClosed(session.sessionId, reason)}
+            onHostTrustSaved={onAddTerminal}
             onStatusChange={(status, sshDetails) =>
               onSessionStatusChange(session.sessionId, status, sshDetails)
             }
