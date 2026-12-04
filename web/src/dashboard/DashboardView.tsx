@@ -12,6 +12,7 @@ import {
   type ServerSession,
   type SessionStatus,
 } from "@/lib/sessions";
+import { type SshConnectionDetails } from "@/lib/ssh-connection-details";
 import { WorkspaceHeader } from "@/components/WorkspaceHeader";
 import { useI18n } from "@/i18n";
 import { usePersonalization } from "@/theme";
@@ -349,7 +350,7 @@ export function DashboardView() {
   );
 
   const handleSessionStatusChange = useCallback(
-    (sessionId: string, status: SessionStatus) => {
+    (sessionId: string, status: SessionStatus, sshDetails?: SshConnectionDetails) => {
       if (status === "open") {
         const session = sessionsRef.current[sessionId];
         if (session) {
@@ -358,12 +359,14 @@ export function DashboardView() {
       }
       setSessions((current) => {
         const session = current[sessionId];
-        if (!session || session.status === status) return current;
+        const details = status === "open" ? sshDetails : undefined;
+        if (!session || (session.status === status && session.sshDetails === details)) return current;
         return {
           ...current,
           [sessionId]: {
             ...session,
             status,
+            sshDetails: details,
             reconnectAttempt:
               status === "open" ? undefined : session.reconnectAttempt,
           },

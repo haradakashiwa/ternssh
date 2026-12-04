@@ -130,6 +130,10 @@ export class SSHSession {
   private negotiatedCipherS2C: string = 'aes128-gcm@openssh.com';
   private negotiatedMacC2S: string = 'none';
   private negotiatedMacS2C: string = 'none';
+  private compressionC2S?: 'none';
+  private compressionS2C?: 'none';
+  private hostSignatureAlgorithm?: string;
+  private authentication?: { method: 'password' } | { method: 'publickey'; signatureAlgorithm: string };
 
   private keepaliveInterval: ReturnType<typeof setInterval> | null = null;
   private keepaliveFailCount: number = 0;
@@ -694,6 +698,9 @@ export class SSHSession {
           this.negotiatedMacS2C = getCipherSpec(this.negotiatedCipherS2C).aead
             ? 'none'
             : negotiate(getMacAlgorithmsForCipher(this.negotiatedCipherS2C), serverKex.macS2C, 'S2C MAC');
+          // This client only offers and implements "none". Report it only if the peer offered it too.
+          this.compressionC2S = serverKex.compressionC2S.includes('none') ? 'none' : undefined;
+          this.compressionS2C = serverKex.compressionS2C.includes('none') ? 'none' : undefined;
           this.sendDebug(`Negotiated KEX: ${this.negotiatedKexAlgorithm}, C2S: ${this.negotiatedCipherC2S}/${this.negotiatedMacC2S}, S2C: ${this.negotiatedCipherS2C}/${this.negotiatedMacS2C}`);
           await this.sendKEXECDHInit();
         } catch (e) {
@@ -947,6 +954,10 @@ export class SSHSession {
                       (signatureBlob[sigOffset+2] << 8) | signatureBlob[sigOffset+3];
     sigOffset += 4;
     const rawSig = signatureBlob.subarray(sigOffset, sigOffset + rawSigLen);
+    // This is the algorithm on the wire, not a statement that the host was trusted.
+    this.hostSignatureAlgorithm = sigTypeLen > 0 && rawSigLen > 0 &&
+      sigOffset + rawSigLen === signatureBlob.length && /^[a-zA-Z0-9@._+-]{1,64}$/.test(sigType)
+      ? sigType : undefined;
     this.sendDebug(`Signature type: ${sigType}, raw sig len: ${rawSig.length}`);
 
     if (keyType === 'ssh-ed25519') {
@@ -1142,13 +1153,16 @@ export class SSHSession {
 
     if (this.config.authMethod === 'publickey' && this.config.privateKey) {
       this.sendStatus('正在使用密钥认证...');
-      authRequest = await SSHAuth.buildPublicKeyAuthRequest(
+      const signedRequest = await SSHAuth.buildPublicKeyAuthRequest(
         this.config.username,
         this.config.privateKey,
         this.sessionID!,
         this.config.privateKeyPassphrase,
       );
+      authRequest = signedRequest.payload;
+      this.authentication = { method: 'publickey', signatureAlgorithm: signedRequest.signatureAlgorithm };
     } else {
+      this.authentication = { method: 'password' };
       authRequest = SSHAuth.buildPasswordAuthRequest(
         this.config.username,
         this.config.password
@@ -1171,7 +1185,7 @@ export class SSHSession {
           this.state = 'ready';
           this.startKeepalive();
         } else {
-          this.sendStatus('认证成功');
+          this.sendAuthenticatedStatus();
           this.state = 'shell';
           this.startKeepalive();
           await this.openShell();
@@ -1915,6 +1929,33 @@ export class SSHSession {
     }
     if (output) {
       this.ws.send(output);
+    }
+  }
+
+  private sendAuthenticatedStatus(): void {
+    if (!this.negotiatedKexAlgorithm || !this.authentication) {
+      this.sendStatus('认证成功');
+      return;
+    }
+    const direction = (cipher: string, mac: string, compression?: 'none') => ({
+      cipher,
+      integrity: getCipherSpec(cipher).aead ? 'aead' : mac,
+      compression,
+    });
+    try {
+      this.ws.send(JSON.stringify({
+        type: 'status',
+        message: '认证成功',
+        sshDetails: {
+          kex: this.negotiatedKexAlgorithm,
+          hostSignature: this.hostSignatureAlgorithm,
+          c2s: direction(this.negotiatedCipherC2S, this.negotiatedMacC2S, this.compressionC2S),
+          s2c: direction(this.negotiatedCipherS2C, this.negotiatedMacS2C, this.compressionS2C),
+          authentication: this.authentication,
+        },
+      }));
+    } catch {
+      // The WebSocket may already be closed.
     }
   }
 

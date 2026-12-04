@@ -14,6 +14,7 @@ import {
 } from "@/lib/sessions";
 import { formatPollIntervalLabel } from "@/lib/status-widget-config";
 import { useSessionStatus } from "@/lib/use-session-status";
+import { getSshDirectionValues, type SshConnectionDetails } from "@/lib/ssh-connection-details";
 import { cn } from "@/lib/utils";
 import { MetricBar } from "@/widgets/shared/MetricBar";
 import { LoadRingChart } from "@/widgets/shared/LoadRingChart";
@@ -39,6 +40,30 @@ function findServer(tree: TreeNode[], serverId: string): Server | null {
   return null;
 }
 
+function SshDetails({ details }: { details: SshConnectionDetails }) {
+  const t = useT();
+  const auth = details.authentication;
+  const directions = (["cipher", "integrity", "compression"] as const).flatMap((field) =>
+    getSshDirectionValues(details.c2s[field], details.s2c[field]).map(({ direction, value }) => (
+      <div key={`${field}-${direction}`}>
+        <dt>{t(`status.ssh.${field}`)} · {t(`status.ssh.${direction}`)}</dt>
+        <dd className="[overflow-wrap:anywhere]">
+          {field === "integrity" && value === "aead" ? t("status.ssh.aead")
+            : value === "none" ? t("status.ssh.none") : <code>{value}</code>}
+        </dd>
+      </div>
+    )),
+  );
+  return (
+    <dl className="space-y-2 border-t border-[var(--color-border)] pt-3 text-[11px] text-[var(--color-muted-foreground)] [&_dd]:text-[var(--color-foreground)]">
+      {details.kex && <div><dt>{t("status.ssh.kex")}</dt><dd className="[overflow-wrap:anywhere]"><code>{details.kex}</code></dd></div>}
+      {details.hostSignature && <div><dt>{t("status.ssh.hostSignature")}</dt><dd className="[overflow-wrap:anywhere]"><code>{details.hostSignature}</code></dd></div>}
+      {directions}
+      {auth && <div><dt>{t("status.ssh.authentication")}</dt><dd className="[overflow-wrap:anywhere]">{t(`status.ssh.${auth.method}`)}{auth.method === "publickey" && auth.signatureAlgorithm && <> · <code>{auth.signatureAlgorithm}</code></>}</dd></div>}
+    </dl>
+  );
+}
+
 export function StatusWidget({
   activeServerId,
   activeSessionId,
@@ -56,6 +81,9 @@ export function StatusWidget({
     pollIntervalMs,
   });
 
+  const sshDetails = session?.sessionId === activeSessionId && session?.status === "open"
+    ? session.sshDetails
+    : undefined;
   if (!session) {
     return (
       <div className="flex h-full items-center justify-center p-4 text-sm text-[var(--color-muted-foreground)]">
@@ -66,7 +94,7 @@ export function StatusWidget({
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex items-start justify-between gap-2 border-b border-[var(--color-border)] p-3">
+      <div className="flex shrink-0 items-start justify-between gap-2 border-b border-[var(--color-border)] p-3">
         <div className="min-w-0">
           <div className="truncate text-sm font-medium">
             {server?.name ?? t("common.unknownServer")}
@@ -102,92 +130,97 @@ export function StatusWidget({
         <div className="alert-destructive px-3 py-2 text-xs">{error}</div>
       )}
 
-      {isSessionAlive(session.status) && metrics && (
+      {isSessionAlive(session.status) && (metrics || sshDetails) && (
         <div className="min-h-0 flex-1 space-y-4 overflow-auto p-3">
-          <div className="grid grid-cols-3 gap-2">
-            <LoadRingChart
-              label={t("status.load1")}
-              percent={loadToPercent(metrics.load1, metrics.cpuCount)}
-              value={metrics.load1}
-            />
-            <LoadRingChart
-              label={t("status.load5")}
-              percent={loadToPercent(metrics.load5, metrics.cpuCount)}
-              value={metrics.load5}
-            />
-            <LoadRingChart
-              label={t("status.load15")}
-              percent={loadToPercent(metrics.load15, metrics.cpuCount)}
-              value={metrics.load15}
-            />
-          </div>
+          {metrics && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-3 gap-2">
+                <LoadRingChart
+                  label={t("status.load1")}
+                  percent={loadToPercent(metrics.load1, metrics.cpuCount)}
+                  value={metrics.load1}
+                />
+                <LoadRingChart
+                  label={t("status.load5")}
+                  percent={loadToPercent(metrics.load5, metrics.cpuCount)}
+                  value={metrics.load5}
+                />
+                <LoadRingChart
+                  label={t("status.load15")}
+                  percent={loadToPercent(metrics.load15, metrics.cpuCount)}
+                  value={metrics.load15}
+                />
+              </div>
 
-          <MetricBar
-            label={t("status.cpu")}
-            value={metrics.cpuUsedPercent}
-            detail={
-              metrics.cpuUsedPercent !== null
-                ? metrics.cpuCount !== null
-                  ? t("status.cpuWithCores", {
-                      percent: metrics.cpuUsedPercent,
-                      cores: metrics.cpuCount,
-                    })
-                  : `${metrics.cpuUsedPercent}%`
-                : "-"
-            }
-          />
+              <MetricBar
+                label={t("status.cpu")}
+                value={metrics.cpuUsedPercent}
+                detail={
+                  metrics.cpuUsedPercent !== null
+                    ? metrics.cpuCount !== null
+                      ? t("status.cpuWithCores", {
+                          percent: metrics.cpuUsedPercent,
+                          cores: metrics.cpuCount,
+                        })
+                      : `${metrics.cpuUsedPercent}%`
+                    : "-"
+                }
+              />
 
-          <MetricBar
-            label={t("status.memory")}
-            value={metrics.memoryUsedPercent}
-            detail={
-              metrics.memoryTotal !== null
-                ? metrics.memoryUsedPercent !== null
-                  ? t("status.availablePercent", {
-                      percent: metrics.memoryUsedPercent,
-                      available: formatBytes(metrics.memoryAvailable),
-                      total: formatBytes(metrics.memoryTotal),
-                    })
-                  : t("status.available", {
-                      available: formatBytes(metrics.memoryAvailable),
-                      total: formatBytes(metrics.memoryTotal),
-                    })
-                : "-"
-            }
-          />
+              <MetricBar
+                label={t("status.memory")}
+                value={metrics.memoryUsedPercent}
+                detail={
+                  metrics.memoryTotal !== null
+                    ? metrics.memoryUsedPercent !== null
+                      ? t("status.availablePercent", {
+                          percent: metrics.memoryUsedPercent,
+                          available: formatBytes(metrics.memoryAvailable),
+                          total: formatBytes(metrics.memoryTotal),
+                        })
+                      : t("status.available", {
+                          available: formatBytes(metrics.memoryAvailable),
+                          total: formatBytes(metrics.memoryTotal),
+                        })
+                    : "-"
+                }
+              />
 
-          <MetricBar
-            label={t("status.disk")}
-            value={metrics.diskUsedPercent}
-            detail={
-              metrics.diskUsedPercent !== null
-                ? t("status.availablePercent", {
-                    percent: metrics.diskUsedPercent,
-                    available: formatBytes(metrics.diskAvailable),
-                    total: formatBytes(metrics.diskTotal),
-                  })
-                : "-"
-            }
-          />
+              <MetricBar
+                label={t("status.disk")}
+                value={metrics.diskUsedPercent}
+                detail={
+                  metrics.diskUsedPercent !== null
+                    ? t("status.availablePercent", {
+                        percent: metrics.diskUsedPercent,
+                        available: formatBytes(metrics.diskAvailable),
+                        total: formatBytes(metrics.diskTotal),
+                      })
+                    : "-"
+                }
+              />
 
-          <div className="grid grid-cols-1 gap-2 text-[11px]">
-            <div className="flex justify-between gap-3">
-              <span className="text-[var(--color-muted-foreground)]">
-                {t("status.uptime")}
-              </span>
-              <span>{formatDuration(metrics.uptimeSeconds)}</span>
+              <div className="grid grid-cols-1 gap-2 text-[11px]">
+                <div className="flex justify-between gap-3">
+                  <span className="text-[var(--color-muted-foreground)]">
+                    {t("status.uptime")}
+                  </span>
+                  <span>{formatDuration(metrics.uptimeSeconds)}</span>
+                </div>
+                <div className="flex justify-between gap-3">
+                  <span className="text-[var(--color-muted-foreground)]">
+                    {t("status.system")}
+                  </span>
+                  <span className="truncate text-right">{metrics.osInfo ?? "-"}</span>
+                </div>
+              </div>
             </div>
-            <div className="flex justify-between gap-3">
-              <span className="text-[var(--color-muted-foreground)]">
-                {t("status.system")}
-              </span>
-              <span className="truncate text-right">{metrics.osInfo ?? "-"}</span>
-            </div>
-          </div>
+          )}
+          {sshDetails && <SshDetails details={sshDetails} />}
         </div>
       )}
 
-      {isSessionAlive(session.status) && loading && !metrics && !error && (
+      {isSessionAlive(session.status) && loading && !metrics && !sshDetails && !error && (
         <div className="flex flex-1 items-center justify-center p-4 text-sm text-[var(--color-muted-foreground)]">
           {t("status.collecting")}
         </div>

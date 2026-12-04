@@ -51,7 +51,7 @@ export interface TerminalWidgetProps {
   onSelectSession: (sessionId: string) => void;
   onAddTerminal: () => void;
   onCloseTerminal: (sessionId: string) => void;
-  onSessionStatusChange: (sessionId: string, status: SessionStatus) => void;
+  onSessionStatusChange: (sessionId: string, status: SessionStatus, sshDetails?: ServerSession["sshDetails"]) => void;
   onSessionClosed: (sessionId: string, reason?: SessionCloseReason) => void;
   onStatusChange?: (status: string) => void;
 }
