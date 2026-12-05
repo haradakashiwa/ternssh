@@ -206,6 +206,8 @@ export const en: Messages = {
     received: "Fingerprint received",
     instruction: "Verify the full fingerprint using the server console or with your administrator before accepting the new key.",
     confirm: "Accept new host key",
+    changedWarning: "This server's host key does not match the one you trusted before. The server may have been reinstalled or rekeyed, or someone may be intercepting the connection (man-in-the-middle attack). Do not accept it until you have verified it.",
+    typeToConfirm: "Type the last {count} characters of the received fingerprint to confirm:",
     signatureFailed: "Host signature verification failed. The connection was closed.",
     failed: "Confirmation expired or could not be saved. Reconnect and verify again.",
   },

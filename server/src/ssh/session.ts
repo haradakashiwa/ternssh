@@ -87,7 +87,6 @@ export class SSHSession {
   private sftpConnections = new Map<WebSocket, SftpWebSocketState>();
   private socket: any;
   private config: SSHConnectionConfig;
-
   private sftpAttachUrl?: string;
 
   private transport: SSHTransport;
@@ -153,7 +152,6 @@ export class SSHSession {
     ws: WebSocket,
     socket: any,
     config: SSHConnectionConfig,
-    _strictHostKeyVerify: boolean = true,
     debugMode: boolean = false,
     sftpAttachUrl?: string,
     execOnly: boolean = false,
@@ -162,7 +160,6 @@ export class SSHSession {
     this.ws = ws;
     this.socket = socket;
     this.config = config;
-
     this.debugMode = debugMode;
     this.sftpAttachUrl = sftpAttachUrl;
     this.execOnly = execOnly;
