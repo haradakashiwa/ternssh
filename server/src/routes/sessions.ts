@@ -69,6 +69,10 @@ async function forwardToSessionDo(
   return stub.fetch(c.req.raw);
 }
 
+sessionRoutes.post("/:id/host-key", async (c) => {
+  return forwardToSessionDo(c, c.req.param("id"));
+});
+
 sessionRoutes.get("/:id/status", async (c) => {
   return forwardToSessionDo(c, c.req.param("id"));
 });

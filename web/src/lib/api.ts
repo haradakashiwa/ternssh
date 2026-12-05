@@ -313,6 +313,11 @@ export const api = {
     request<Dashboard>("/api/v1/me/reset", {
       method: "POST",
     }).then((response) => response.dashboard),
+  confirmHostTrust: (sessionId: string, token: string, fingerprint: string) =>
+    request<{ ok: true }>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/host-key`, {
+      method: "POST",
+      body: JSON.stringify({ token, fingerprint }),
+    }),
   createSession: (serverId: string) =>
     request<{
       sessionId: string;

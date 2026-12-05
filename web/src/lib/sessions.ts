@@ -1,3 +1,5 @@
+import type { SshConnectionDetails } from "./ssh-connection-details";
+
 export type SessionStatus = "connecting" | "open" | "closed" | "error";
 
 export interface ServerSession {
@@ -7,6 +9,7 @@ export interface ServerSession {
   sftpWsUrl: string;
   status: SessionStatus;
   reconnectAttempt?: number;
+  sshDetails?: SshConnectionDetails;
 }
 
 export const MAX_SESSION_RECONNECT_ATTEMPTS = 3;

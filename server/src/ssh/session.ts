@@ -25,6 +25,7 @@ import {
   SSH_MSG_DEBUG,
   SSH_MSG_UNIMPLEMENTED,
 } from './types';
+import { HYBRID_HOST_KEY_ALGORITHM, signatureFields, verifyHybridHostSignature } from './host-signature';
 import { SSHTransport } from './transport';
 import { SSHPacketParser, SSHPacketBuilder } from './packet';
 import {
@@ -86,7 +87,7 @@ export class SSHSession {
   private sftpConnections = new Map<WebSocket, SftpWebSocketState>();
   private socket: any;
   private config: SSHConnectionConfig;
-  private strictHostKeyVerify: boolean;
+
   private sftpAttachUrl?: string;
 
   private transport: SSHTransport;
@@ -115,6 +116,7 @@ export class SSHSession {
   private kexInitLocal: Uint8Array | null = null;
   private kexInitRemote: Uint8Array | null = null;
 
+  private negotiatedHostAlgorithm?: string;
   private negotiatedKexAlgorithm: string | null = null;
   private ecdhKeyPair: CryptoKeyPair | null = null;
   private curve25519KeyPair: Curve25519KeyPair | null = null;
@@ -130,6 +132,10 @@ export class SSHSession {
   private negotiatedCipherS2C: string = 'aes128-gcm@openssh.com';
   private negotiatedMacC2S: string = 'none';
   private negotiatedMacS2C: string = 'none';
+  private compressionC2S?: 'none';
+  private compressionS2C?: 'none';
+  private hostSignatureAlgorithm?: string;
+  private authentication?: { method: 'password' } | { method: 'publickey'; signatureAlgorithm: string };
 
   private keepaliveInterval: ReturnType<typeof setInterval> | null = null;
   private keepaliveFailCount: number = 0;
@@ -147,15 +153,16 @@ export class SSHSession {
     ws: WebSocket,
     socket: any,
     config: SSHConnectionConfig,
-    strictHostKeyVerify: boolean = true,
+    _strictHostKeyVerify: boolean = true,
     debugMode: boolean = false,
     sftpAttachUrl?: string,
     execOnly: boolean = false,
+    private readonly requestHostTrust?: (fingerprint: string, algorithm: string) => Promise<string>,
   ) {
     this.ws = ws;
     this.socket = socket;
     this.config = config;
-    this.strictHostKeyVerify = strictHostKeyVerify;
+
     this.debugMode = debugMode;
     this.sftpAttachUrl = sftpAttachUrl;
     this.execOnly = execOnly;
@@ -686,6 +693,7 @@ export class SSHSession {
           const serverKex = parseKEXInit(payload);
           const clientKex = parseKEXInit(this.kexInitLocal!);
           this.negotiatedKexAlgorithm = negotiate(clientKex.kexAlgorithms, serverKex.kexAlgorithms, 'KEX algorithm');
+          this.negotiatedHostAlgorithm = negotiate(clientKex.hostKeyAlgorithms, serverKex.hostKeyAlgorithms, 'host key algorithm');
           this.negotiatedCipherC2S = negotiate(clientKex.encryptionC2S, serverKex.encryptionC2S, 'C2S cipher');
           this.negotiatedCipherS2C = negotiate(clientKex.encryptionS2C, serverKex.encryptionS2C, 'S2C cipher');
           this.negotiatedMacC2S = getCipherSpec(this.negotiatedCipherC2S).aead
@@ -694,6 +702,9 @@ export class SSHSession {
           this.negotiatedMacS2C = getCipherSpec(this.negotiatedCipherS2C).aead
             ? 'none'
             : negotiate(getMacAlgorithmsForCipher(this.negotiatedCipherS2C), serverKex.macS2C, 'S2C MAC');
+          // This client only offers and implements "none". Report it only if the peer offered it too.
+          this.compressionC2S = serverKex.compressionC2S.includes('none') ? 'none' : undefined;
+          this.compressionS2C = serverKex.compressionS2C.includes('none') ? 'none' : undefined;
           this.sendDebug(`Negotiated KEX: ${this.negotiatedKexAlgorithm}, C2S: ${this.negotiatedCipherC2S}/${this.negotiatedMacC2S}, S2C: ${this.negotiatedCipherS2C}/${this.negotiatedMacS2C}`);
           await this.sendKEXECDHInit();
         } catch (e) {
@@ -726,6 +737,7 @@ export class SSHSession {
           await this.disconnectHybridKex(new Error('NEWKEYS received before hybrid key exchange completed'));
           break;
         }
+        if (!this.derivedKeys) { this.close(); return; }
         this.sendDebug(`Received NEWKEYS, seqNumSend=${this.seqNumSend}`);
         const newKeys = new Uint8Array([SSH_MSG_NEWKEYS]);
         const packet = await SSHPacketBuilder.build(
@@ -844,60 +856,47 @@ export class SSHSession {
     this.hostKeyFingerprint = 'SHA256:' + btoa(String.fromCharCode(...fpHash)).replace(/=+$/, '');
     this.sendDebug(`Host key fingerprint: ${this.hostKeyFingerprint}`);
 
-    // --- known_hosts verification (TOFU) ---
-    // Send fingerprint to frontend for storage
+    const algorithm = this.negotiatedHostAlgorithm;
     try {
-      this.ws.send(JSON.stringify({ type: 'host_key', fingerprint: this.hostKeyFingerprint }));
-    } catch (e) { /* ws closed */ }
-
-    // Compare against expected fingerprint if provided
-    if (this.config.expectedFingerprint) {
-      if (this.config.expectedFingerprint !== this.hostKeyFingerprint) {
-        this.sendError(
-          `主机密钥指纹不匹配！可能存在中间人攻击。\n` +
-          `已知指纹: ${this.config.expectedFingerprint}\n` +
-          `实际指纹: ${this.hostKeyFingerprint}\n` +
-          `连接已阻断。如需信任新密钥，请清除该服务器的 known_hosts 记录后重试。`
-        );
-        this.close();
-        return;
+      const fields = signatureFields(signature);
+      if (!algorithm || fields.algorithm !== algorithm) throw new Error('Unexpected host signature algorithm');
+      let valid: boolean | null;
+      if (algorithm === HYBRID_HOST_KEY_ALGORITHM) {
+        const key = signatureFields(hostKey);
+        valid = key.algorithm === algorithm && await verifyHybridHostSignature(key.body, fields.body, H);
+      } else {
+        const expectedType = algorithm.startsWith('rsa-sha2-') ? 'ssh-rsa' : algorithm;
+        const length = readUint32(hostKey, 0);
+        if (length < 1 || length > hostKey.length - 4 || this.textDecoder.decode(hostKey.subarray(4, 4 + length)) !== expectedType) {
+          throw new Error('Unexpected host key type');
+        }
+        valid = await this.verifyHostKeySignature(hostKey, signature, H);
       }
-      this.sendStatus(`主机密钥验证通过 ✓`);
-    } else {
-      this.sendStatus(`服务器指纹: ${this.hostKeyFingerprint}（首次连接，已记录）`);
+      if (valid !== true) throw new Error('Host signature verification failed');
+      this.hostSignatureAlgorithm = algorithm;
+      this.sendDebug('Host key signature verification: PASS');
+    } catch (error) {
+      this.sendDebug(`Host signature verification failed: ${String(error)}`);
+      try { this.ws.send(JSON.stringify({ type: 'error', code: 'ssh_host_signature_failed' })); } catch { /* closed */ }
+      this.close();
+      return;
     }
 
-    // Verify host key signature to confirm exchange hash is correct
-    let sigVerified: boolean | null = false;
-    try {
-      sigVerified = await this.verifyHostKeySignature(hostKey, signature, H);
-      if (sigVerified === null) {
-        this.sendDebug('Host key signature verification: UNSUPPORTED ALGORITHM');
-        if (this.strictHostKeyVerify) {
-          this.sendError('主机密钥签名验证失败：不支持的密钥算法');
-          this.close();
-          return;
+    if (this.config.expectedFingerprint !== this.hostKeyFingerprint) {
+      try {
+        if (this.requestHostTrust) {
+          const token = await this.requestHostTrust(this.hostKeyFingerprint, algorithm);
+          this.ws.send(JSON.stringify({
+            type: 'ssh_host_key_challenge', token, algorithm,
+            previous: this.config.expectedFingerprint ?? null,
+            fingerprint: this.hostKeyFingerprint,
+            host: this.config.host, port: this.config.port,
+          }));
         }
-        this.sendStatus('主机密钥签名验证被跳过（暂不支持该算法）');
-      } else {
-        this.sendDebug(`Host key signature verification: ${sigVerified ? 'PASS' : 'FAIL'}`);
-        if (!sigVerified) {
-          if (this.strictHostKeyVerify) {
-            this.sendError('主机密钥签名验证失败，连接被阻断。如需跳过，请设置 STRICT_HOST_KEY_VERIFY=false');
-            this.close();
-            return;
-          }
-          this.sendError('主机密钥签名验证失败 - 可能会有安全风险，但不阻断连接（严格模式已关闭）');
-        }
-      }
-    } catch (e) {
-      const errMsg = e instanceof Error ? e.message : String(e);
-      this.sendDebug(`Signature verification error: ${errMsg}`);
-      if (this.strictHostKeyVerify) {
-        this.sendError('主机密钥签名验证异常: ' + errMsg);
+      } finally {
         this.close();
-        return;
       }
+      return;
     }
 
     if (!this.sessionID) {
@@ -947,6 +946,10 @@ export class SSHSession {
                       (signatureBlob[sigOffset+2] << 8) | signatureBlob[sigOffset+3];
     sigOffset += 4;
     const rawSig = signatureBlob.subarray(sigOffset, sigOffset + rawSigLen);
+    // This is the algorithm on the wire, not a statement that the host was trusted.
+    this.hostSignatureAlgorithm = sigTypeLen > 0 && rawSigLen > 0 &&
+      sigOffset + rawSigLen === signatureBlob.length && /^[a-zA-Z0-9@._+-]{1,64}$/.test(sigType)
+      ? sigType : undefined;
     this.sendDebug(`Signature type: ${sigType}, raw sig len: ${rawSig.length}`);
 
     if (keyType === 'ssh-ed25519') {
@@ -1142,13 +1145,16 @@ export class SSHSession {
 
     if (this.config.authMethod === 'publickey' && this.config.privateKey) {
       this.sendStatus('正在使用密钥认证...');
-      authRequest = await SSHAuth.buildPublicKeyAuthRequest(
+      const signedRequest = await SSHAuth.buildPublicKeyAuthRequest(
         this.config.username,
         this.config.privateKey,
         this.sessionID!,
         this.config.privateKeyPassphrase,
       );
+      authRequest = signedRequest.payload;
+      this.authentication = { method: 'publickey', signatureAlgorithm: signedRequest.signatureAlgorithm };
     } else {
+      this.authentication = { method: 'password' };
       authRequest = SSHAuth.buildPasswordAuthRequest(
         this.config.username,
         this.config.password
@@ -1171,7 +1177,7 @@ export class SSHSession {
           this.state = 'ready';
           this.startKeepalive();
         } else {
-          this.sendStatus('认证成功');
+          this.sendAuthenticatedStatus();
           this.state = 'shell';
           this.startKeepalive();
           await this.openShell();
@@ -1915,6 +1921,33 @@ export class SSHSession {
     }
     if (output) {
       this.ws.send(output);
+    }
+  }
+
+  private sendAuthenticatedStatus(): void {
+    if (!this.negotiatedKexAlgorithm || !this.authentication) {
+      this.sendStatus('认证成功');
+      return;
+    }
+    const direction = (cipher: string, mac: string, compression?: 'none') => ({
+      cipher,
+      integrity: getCipherSpec(cipher).aead ? 'aead' : mac,
+      compression,
+    });
+    try {
+      this.ws.send(JSON.stringify({
+        type: 'status',
+        message: '认证成功',
+        sshDetails: {
+          kex: this.negotiatedKexAlgorithm,
+          hostSignature: this.hostSignatureAlgorithm,
+          c2s: direction(this.negotiatedCipherC2S, this.negotiatedMacC2S, this.compressionC2S),
+          s2c: direction(this.negotiatedCipherS2C, this.negotiatedMacS2C, this.compressionS2C),
+          authentication: this.authentication,
+        },
+      }));
+    } catch {
+      // The WebSocket may already be closed.
     }
   }
 
