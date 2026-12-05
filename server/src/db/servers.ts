@@ -316,7 +316,7 @@ export async function createServer(
       .prepare(
         `INSERT INTO servers (id, user_id, name, host, port, username, auth_type, credential_ref,
                               connection_type, tunnel_credential_ref, host_fingerprint, group_id, sort_order)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         serverId,
@@ -329,6 +329,7 @@ export async function createServer(
         credentialId,
         connectionType,
         tunnelCredentialId,
+        null,
         groupId,
         sortOrder,
       ),

@@ -567,7 +567,6 @@ export class SshSession extends DurableObject<Env> {
         socket,
         config,
         false,
-        false,
         undefined,
         true,
       );
@@ -746,7 +745,7 @@ export class SshSession extends DurableObject<Env> {
       const socket = await connectToServer(config);
 
       this.connectionConfig = config;
-      const session = new SSHSession(ws, socket, config, true, false, undefined, false, requestHostTrust);
+      const session = new SSHSession(ws, socket, config, false, undefined, false, requestHostTrust);
       this.sshSession = session;
       await session.startHandshake();
     })();

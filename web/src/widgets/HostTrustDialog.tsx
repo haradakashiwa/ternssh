@@ -13,6 +13,7 @@ export interface HostTrustChallenge {
   port: number;
 }
 
+const CONFIRM_SUFFIX_LENGTH = 8;
 const fingerprintPattern = /^SHA256:[A-Za-z0-9+/]{43}$/;
 
 export function parseHostTrustChallenge(message: string): HostTrustChallenge | null {
@@ -41,13 +42,17 @@ export function HostTrustDialog({ sessionId, challenge, onCancel, onSaved }: {
   const titleId = useId();
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [typed, setTyped] = useState("");
+  const changed = challenge.previous !== null;
+  const confirmSuffix = challenge.fingerprint.slice(-CONFIRM_SUFFIX_LENGTH);
+  const canConfirm = !saving && (!changed || typed.trim() === confirmSuffix);
 
   return (
     <Modal open onOpenChange={(open) => { if (!open && !saving) onCancel(); }}>
       <form role="dialog" aria-modal="true" aria-labelledby={titleId} className="space-y-4"
         onSubmit={async (event) => {
           event.preventDefault();
-          if (saving) return;
+          if (!canConfirm) return;
           setSaving(true);
           setFailed(false);
           try {
@@ -66,11 +71,24 @@ export function HostTrustDialog({ sessionId, challenge, onCancel, onSaved }: {
           {challenge.previous && <div><dt>{t("hostTrust.previous")}</dt><dd><code>{challenge.previous}</code></dd></div>}
           <div><dt>{t("hostTrust.received")}</dt><dd><code>{challenge.fingerprint}</code></dd></div>
         </dl>
+        {changed && (
+          <p role="alert" className="rounded border border-[var(--color-destructive)] p-3 text-sm font-medium text-[var(--color-destructive)]">
+            {t("hostTrust.changedWarning")}
+          </p>
+        )}
         <p className="text-sm">{t("hostTrust.instruction")}</p>
+        {changed && (
+          <label className="block space-y-1 text-sm">
+            <span>{t("hostTrust.typeToConfirm", { count: CONFIRM_SUFFIX_LENGTH })}</span>
+            <input value={typed} onChange={(event) => setTyped(event.target.value)}
+              autoComplete="off" spellCheck={false} disabled={saving}
+              className="w-full rounded border border-[var(--color-border)] bg-transparent px-2 py-1 font-mono" />
+          </label>
+        )}
         {failed && <p role="alert" className="text-sm text-[var(--color-destructive)]">{t("hostTrust.failed")}</p>}
         <div className="flex flex-wrap justify-end gap-2">
-          <Button type="button" variant="secondary" onClick={onCancel} disabled={saving}>{t("common.cancel")}</Button>
-          <Button type="submit" disabled={saving}>{t(saving ? "common.saving" : "hostTrust.confirm")}</Button>
+          <Button type="button" variant="secondary" onClick={onCancel} disabled={saving} autoFocus>{t("common.cancel")}</Button>
+          <Button type="submit" variant={changed ? "destructive" : "default"} disabled={!canConfirm}>{t(saving ? "common.saving" : "hostTrust.confirm")}</Button>
         </div>
       </form>
     </Modal>
