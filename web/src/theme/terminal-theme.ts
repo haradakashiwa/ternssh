@@ -150,18 +150,9 @@ export function buildXtermTheme(
 ): XtermTerminalTheme {
   const base =
     appearance === "dark" ? DARK_ANSI_PALETTE : LIGHT_ANSI_PALETTE;
-  // Shells often echo bracketed paste with ANSI black/white/dim instead of the
-  // default foreground; align neutral slots so paste matches typed text.
-  const neutral = {
-    black: colors.foreground,
-    white: colors.foreground,
-    brightBlack: colors.foreground,
-    brightWhite: colors.foreground,
-  };
   return {
     ...colors,
     ...base,
-    ...neutral,
     cursorAccent: colors.background,
     selectionBackground:
       appearance === "dark"
