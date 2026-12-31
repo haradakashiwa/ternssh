@@ -1,0 +1,72 @@
+name: Regression checks
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: read
+
+jobs:
+  macos-approval:
+    runs-on: macos-15
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: tools/macos-approval
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Test immutable batch validation and display
+        run: swift test
+      - name: Build hardened approval app for Apple Silicon
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift build -c release --arch arm64
+          bin_dir=$(swift build -c release --arch arm64 --show-bin-path)
+          app="$RUNNER_TEMP/TernSSHApproval.app"
+          mkdir -p "$app/Contents/MacOS"
+          install -m 755 "$bin_dir/TernSSHApproval" "$app/Contents/MacOS/TernSSHApproval"
+          install -m 644 Info.plist "$app/Contents/Info.plist"
+          plutil -replace TernSSHTrustedOrigin -string https://approval.example "$app/Contents/Info.plist"
+          codesign --force --sign - --options runtime --identifier dev.ternssh.CommandApproval "$app"
+          codesign --verify --strict "$app"
+          codesign -dr - "$app"
+          expected_hash=$(codesign -dv --verbose=4 "$app" 2>&1 | sed -n 's/^CDHash=//p')
+          actual_hash=$("$app/Contents/MacOS/TernSSHApproval" verify-build | jq -er '.cdhash')
+          test -n "$expected_hash" && test "$actual_hash" = "$expected_hash"
+
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+
+      - name: Install locked dependencies
+        run: |
+          npm ci --prefix server --no-audit --no-fund
+          npm ci --prefix web --no-audit --no-fund
+
+      - name: Check server types
+        run: server/node_modules/.bin/tsc -p server/tsconfig.json --noEmit
+
+      - name: Build frontend
+        run: npm run build --prefix web
+
+      - name: Run regression tests
+        shell: bash
+        env:
+          TERNSSH_WORKSPACE_CI: "1"
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y openssh-sftp-server bubblewrap busybox-static libseccomp2 coreutils python3
+          server/node_modules/.bin/tsx --test
