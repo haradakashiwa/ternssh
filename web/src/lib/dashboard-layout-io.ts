@@ -31,6 +31,27 @@ export class DashboardLayoutImportError extends Error {
   }
 }
 
+function exportWidgetConfig(type: string, config: string | null): string | null {
+  if (type === "mcp_access") return null;
+  if (type !== "ai_command" || !config) return config;
+
+  // Older dashboards kept the AI API key in this widget. Only portable
+  // preferences belong in a layout, even before that key has been migrated.
+  try {
+    const { model, apiBaseUrl } = JSON.parse(config);
+    const safe: { model?: string; apiBaseUrl?: string } = {};
+    if (typeof model === "string") safe.model = model;
+    if (typeof apiBaseUrl === "string" && URL.canParse(apiBaseUrl)) {
+      const url = new URL(apiBaseUrl);
+      const plainEndpoint = !url.username && !url.password && !url.search && !url.hash;
+      if (plainEndpoint && ["https:", "http:"].includes(url.protocol)) safe.apiBaseUrl = apiBaseUrl;
+    }
+    return JSON.stringify(safe);
+  } catch {
+    return null;
+  }
+}
+
 export function buildDashboardLayoutExport(
   dashboard: Dashboard,
 ): DashboardLayoutExport {
@@ -40,7 +61,7 @@ export function buildDashboardLayoutExport(
     name: dashboard.dashboard.name,
     widgets: dashboard.widgets.map((widget) => ({
       type: widget.type as AddableWidgetType,
-      config_json: widget.type === "mcp_access" ? null : widget.config_json,
+      config_json: exportWidgetConfig(widget.type, widget.config_json),
       grid_x: widget.grid_x,
       grid_y: widget.grid_y,
       grid_w: widget.grid_w,

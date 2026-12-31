@@ -61,6 +61,7 @@ function toBytes(data: unknown): Uint8Array | null {
 export async function connectThroughTunnel(
   hostname: string,
   token: CloudflareAccessServiceToken | null,
+  signal?: AbortSignal,
 ): Promise<StreamSocket> {
   const headers = new Headers({ Upgrade: "websocket" });
   if (token) {
@@ -69,10 +70,11 @@ export async function connectThroughTunnel(
   }
 
   const url = `https://${hostname}/`;
+  const deadline = AbortSignal.timeout(CONNECT_TIMEOUT_MS);
   const response = await fetch(url, {
     headers,
     redirect: "manual",
-    signal: AbortSignal.timeout(CONNECT_TIMEOUT_MS),
+    signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
   });
 
   const ws = response.webSocket;

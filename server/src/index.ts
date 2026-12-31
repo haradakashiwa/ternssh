@@ -12,6 +12,7 @@ import { dashboardRoutes } from "./routes/dashboards";
 import { aiRoutes } from "./routes/ai";
 import { authRoutes } from "./routes/auth";
 import { mcpAccessRoutes } from "./routes/mcp-access";
+import { mcpTransferRoutes } from "./routes/mcp-transfers";
 import { mcpRoutes } from "./routes/mcp";
 import { meRoutes } from "./routes/me";
 import { onboardingRoutes } from "./routes/onboarding";
@@ -34,6 +35,7 @@ function isPublicApiPath(pathname: string): boolean {
 }
 
 app.route("/mcp", mcpRoutes);
+app.route("/api/mcp-transfers", mcpTransferRoutes);
 
 app.use(
   "*",

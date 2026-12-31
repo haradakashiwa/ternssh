@@ -4,16 +4,8 @@ FROM node:22-bookworm-slim AS builder
 
 WORKDIR /app
 
-COPY web/package.json web/package-lock.json ./web/
-COPY server/package.json server/package-lock.json ./server/
-COPY package.json package-lock.json ./
-
-RUN npm ci --prefix web && npm ci --prefix server
-
 COPY web/ ./web/
-COPY wrangler.jsonc ./
-
-RUN npm run build --prefix web
+RUN --mount=type=cache,target=/root/.npm npm ci --prefix web && npm run build --prefix web
 
 FROM node:22-bookworm-slim AS runner
 
@@ -26,19 +18,18 @@ ENV NODE_ENV=production \
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates \
-  && rm -rf /var/lib/apt/lists/* \
-  && npm install -g wrangler@4.24.3
+  && rm -rf /var/lib/apt/lists/*
 
-COPY server/package.json server/package-lock.json ./server/
-RUN npm ci --prefix server --omit=dev
-
-COPY wrangler.jsonc ./
+# Use the same workerd and compatibility flags as the Worker tests. The
+# root postinstall would install both subprojects again in the runner.
+COPY package.json package-lock.json wrangler.jsonc ./
 COPY server/ ./server/
-COPY docker/entrypoint.sh /entrypoint.sh
+COPY --chmod=755 docker/entrypoint.sh /entrypoint.sh
 COPY --from=builder /app/server/public ./server/public
-
-RUN chmod +x /entrypoint.sh \
+RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts --include=dev \
+  && npm ci --prefix server --omit=dev \
   && mkdir -p /app/.wrangler
+ENV PATH="/app/node_modules/.bin:$PATH"
 
 VOLUME ["/app/.wrangler"]
 

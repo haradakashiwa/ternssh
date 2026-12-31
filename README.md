@@ -84,9 +84,13 @@ In the card settings, copy the MCP endpoint and create a dedicated token. Store 
 codex mcp add ternssh --url https://your-ternssh.example/mcp --bearer-token-env-var TERNSSH_MCP_TOKEN
 ```
 
-The `list_authorized_servers` tool returns the IDs and display names in the current selection. Changing a server's SSH address, port or login invalidates its grant. Revoke a client token from the settings in the card.
+**Existing pairings stay read-only.** By default `list_authorized_servers` returns only IDs and display names. Each client needs its own token. You can revoke one pairing in the card settings.
 
-Apply D1 migration `0010_mcp_access.sql` when upgrading. For a remote client, serve `/mcp` over HTTPS. If an upstream proxy such as Cloudflare Access also protects `/mcp`, the client must satisfy the proxy's authentication as well as send the TernSSH MCP token.
+To enable SSH operations, verify the server fingerprint in Web Terminal, select **Allow SSH operations** for that server and confirm the selection. Create a new pairing with SSH operations enabled. All operations tokens share the servers enabled for operations, including future additions. Changing the address, port, login, connection type or trusted key invalidates the server grant. After a host key warning, independently verify the new fingerprint in Web Terminal and confirm a fresh selection.
+
+Operations include fixed diagnostics, managed SFTP transfers and resumable jobs. Linux workspace commands require a separate per-server opt-in. Custom host commands require a signed batch approved locally with Touch ID. Approval is disabled until the operator configures a trusted key. See [MCP operations and upgrades](docs/mcp-operations.md) for all 14 tools, clients, limits and rollback steps.
+
+Apply the pending D1 migrations in order through `0017_mcp_workspace_leases.sql` before enabling operations. For a remote client, serve `/mcp` over HTTPS. If an upstream proxy such as Cloudflare Access also protects `/mcp`, the client must satisfy the proxy's authentication as well as send the TernSSH MCP token.
 
 ## Desktop client
 

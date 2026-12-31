@@ -3,7 +3,7 @@
   "name": "ternssh",
   "main": "server/src/index.ts",
   "compatibility_date": "2026-01-01",
-  "compatibility_flags": ["nodejs_compat", "webcrypto_modern_algorithms"],
+  "compatibility_flags": ["nodejs_compat", "webcrypto_modern_algorithms", "enable_request_signal"],
   "keep_vars": true,
   "observability": {
     "enabled": true,

@@ -5,6 +5,7 @@ services:
       - "${PORT:-8787}:${PORT:-8787}"
     environment:
       PORT: "${PORT:-8787}"
+      TERNSSH_APPROVER_SHA256: "${TERNSSH_APPROVER_SHA256:-}"
     volumes:
       - ternssh-data:/app/.wrangler
     restart: unless-stopped

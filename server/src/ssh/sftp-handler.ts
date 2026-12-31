@@ -42,6 +42,7 @@ export class SFTPHandler {
   private sendDebug: SendDebugFn;
   private debugEnabled: boolean;
   private ready: boolean = false;
+  private negotiatedVersion = 0;
   private sftpSendQueue: Array<{ data: Uint8Array; offset: number }> = [];
   private sftpSendQueueHead: number = 0;
   private sftpSendFlushInProgress: boolean = false;
@@ -125,10 +126,11 @@ export class SFTPHandler {
     sendDebug: SendDebugFn,
     debugEnabled: boolean = false,
     onTerminated?: OnSftpTerminatedFn,
+    maxPacketBytes?: number,
   ) {
     this.channelID = channelID;
     this.channel = channel;
-    this.sftp = new SFTPClient();
+    this.sftp = new SFTPClient(maxPacketBytes);
     this.sendEncrypted = sendEncrypted;
     this.sendJSON = sendJSON;
     this.sendBinary = sendBinary;
@@ -165,6 +167,10 @@ export class SFTPHandler {
 
   isReady(): boolean {
     return this.ready;
+  }
+
+  getReadyV3Client(): SFTPClient | null {
+    return this.ready && this.negotiatedVersion === 3 ? this.sftp : null;
   }
 
   dispose(): void {
@@ -252,7 +258,7 @@ export class SFTPHandler {
 
     try {
       if (this.debugEnabled) this.sendDebug(`[SFTP] Waiting for version...`);
-      await versionPromise;
+      this.negotiatedVersion = await versionPromise;
       if (!this.ready) {
         this.ready = true;
         if (this.debugEnabled) this.sendDebug(`[SFTP] Version OK`);

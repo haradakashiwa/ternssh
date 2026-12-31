@@ -4,7 +4,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { build } from "esbuild";
-import { Miniflare } from "miniflare";
+import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import { unstable_splitSqlQuery as statements } from "wrangler";
 
 const bundle = async (entry) => (await build({
@@ -59,7 +59,7 @@ export default {
 
 test("a tunnel connection carries raw bytes over a WebSocket with the Access service token", async (t) => {
   const tunnelModule = await bundle("../src/lib/cloudflare-tunnel.ts");
-  const mf = new Miniflare({
+  const mf = new Miniflare(convertV4MiniflareOptions({
     workers: [
       {
         name: "client", compatibilityDate: "2026-01-01", outboundService: "edge",
@@ -70,7 +70,7 @@ test("a tunnel connection carries raw bytes over a WebSocket with the Access ser
       },
       { name: "edge", modules: true, script: tunnelEdge, compatibilityDate: "2026-01-01" },
     ],
-  });
+  }));
   t.after(() => mf.dispose());
 
   const ok = await mf.dispatchFetch("https://client.test/?token=good");
@@ -87,11 +87,11 @@ test("a tunnel connection carries raw bytes over a WebSocket with the Access ser
 });
 
 test("servers keep their tunnel token private and drop it when they go back to a direct connection", async (t) => {
-  const mf = new Miniflare({
+  const mf = new Miniflare(convertV4MiniflareOptions({
     modules: true, script: await bundle("../src/index.ts"), compatibilityDate: "2026-01-01",
     compatibilityFlags: ["nodejs_compat"], d1Databases: ["DB"], cf: false,
     serviceBindings: { ASSETS: () => new Response("web assets") },
-  });
+  }));
   t.after(() => mf.dispose());
   const db = await mf.getD1Database("DB");
   const migrations = new URL("../migrations/", import.meta.url);

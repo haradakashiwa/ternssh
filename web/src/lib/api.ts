@@ -147,11 +147,15 @@ export interface McpServerChoice {
   id: string;
   name: string;
   identityVersion: string;
+  operations?: boolean;
+  workspaceShell?: boolean;
 }
 
 export interface McpTokenInfo {
   id: string;
   createdAt: string;
+  operations?: boolean;
+  approvalKeyFingerprint?: string | null;
 }
 
 export interface McpAccessState {
@@ -159,7 +163,7 @@ export interface McpAccessState {
   availableServers: McpServerChoice[];
   authorizedServerIds: string[];
   tokens: McpTokenInfo[];
-  recentCalls: Array<{ at: string; target: string | null; result: "listed" }>;
+  recentCalls: Array<{ at: string; target: string | null; result: "listed" | "completed" | "failed" | "timeout" | "unknown" | "uploaded" | "downloaded" }>;
 }
 
 export class ApiResponseError extends Error {
@@ -192,20 +196,24 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   getMcpAccess: (signal: AbortSignal) =>
     request<McpAccessState>("/api/v1/mcp-access/state", { signal, cache: "no-store" }),
-  replaceMcpAuthorization: (revision: number, servers: Pick<McpServerChoice, "id" | "identityVersion">[]) =>
+  replaceMcpAuthorization: (revision: number, servers: Omit<McpServerChoice, "name">[]) =>
     request<{ ok: true }>("/api/v1/mcp-access/authorization", {
       method: "PUT",
       body: JSON.stringify({ revision, servers }),
     }),
   endMcpAuthorization: () =>
     request<{ ok: true }>("/api/v1/mcp-access/authorization", { method: "DELETE" }),
-  issueMcpToken: () =>
+  issueMcpToken: (operations = false) =>
     request<McpTokenInfo & { token: string }>("/api/v1/mcp-access/tokens", {
       method: "POST",
-      body: "{}",
+      body: operations ? JSON.stringify({ operations: true }) : "{}",
     }),
   revokeMcpToken: (id: string) =>
     request<{ ok: true }>(`/api/v1/mcp-access/tokens/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  registerMcpApprovalKey: (id: string, publicKeySpki: string) =>
+    request<{ fingerprint: string }>(`/api/v1/mcp-access/tokens/${encodeURIComponent(id)}/approval-key`, {
+      method: "POST", body: JSON.stringify({ publicKeySpki }),
+    }),
   getMe: () => request<MeResponse>("/api/v1/me"),
   getAiSettings: () =>
     request<{ settings: AiSettings }>("/api/v1/me/ai-settings"),

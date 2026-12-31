@@ -10,6 +10,7 @@ const templateRepo =
   process.env.TEMPLATE_REPO?.trim() ||
   "haradakashiwa/ternssh-cloudflare-workers-template";
 
+const { devDependencies, overrides } = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
 const templatePackageJson = {
   name: "ternssh-cloudflare-workers-template",
   private: true,
@@ -35,8 +36,9 @@ const templatePackageJson = {
     },
   },
   devDependencies: {
-    wrangler: "^4.24.3",
+    wrangler: devDependencies.wrangler,
   },
+  overrides,
 };
 
 const templateGitignore = `node_modules/
