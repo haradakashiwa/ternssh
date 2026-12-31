@@ -10,7 +10,11 @@ permissions:
 
 jobs:
   macos-approval:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-26-intel]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     defaults:
       run:
@@ -25,19 +29,31 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          swift build -c release --arch arm64
-          bin_dir=$(swift build -c release --arch arm64 --show-bin-path)
-          app="$RUNNER_TEMP/TernSSHApproval.app"
-          mkdir -p "$app/Contents/MacOS"
-          install -m 755 "$bin_dir/TernSSHApproval" "$app/Contents/MacOS/TernSSHApproval"
-          install -m 644 Info.plist "$app/Contents/Info.plist"
-          plutil -replace TernSSHTrustedOrigin -string https://approval.example "$app/Contents/Info.plist"
-          codesign --force --sign - --options runtime --identifier dev.ternssh.CommandApproval "$app"
-          codesign --verify --strict "$app"
-          codesign -dr - "$app"
+          build_and_sign() {
+            local arch="$1" bin_dir app
+            swift build -c release --arch "$arch"
+            bin_dir=$(swift build -c release --arch "$arch" --show-bin-path)
+            app="$RUNNER_TEMP/$arch/TernSSHApproval.app"
+            mkdir -p "$app/Contents/MacOS"
+            install -m 755 "$bin_dir/TernSSHApproval" "$app/Contents/MacOS/TernSSHApproval"
+            lipo -verify_arch "$arch" "$app/Contents/MacOS/TernSSHApproval"
+            install -m 644 Info.plist "$app/Contents/Info.plist"
+            plutil -replace TernSSHTrustedOrigin -string https://approval.example "$app/Contents/Info.plist"
+            codesign --force --sign - --options runtime --identifier dev.ternssh.CommandApproval "$app"
+            codesign --verify --strict "$app"
+            codesign -dr - "$app"
+          }
+
+          # Always verify an Apple Silicon release. Also exercise the runtime
+          # signing check natively when cross-compiling on an Intel runner.
+          build_and_sign arm64
+          native_arch=$(uname -m)
+          if [[ "$native_arch" != arm64 ]]; then build_and_sign "$native_arch"; fi
+          app="$RUNNER_TEMP/$native_arch/TernSSHApproval.app"
           expected_hash=$(codesign -dv --verbose=4 "$app" 2>&1 | sed -n 's/^CDHash=//p')
           actual_hash=$("$app/Contents/MacOS/TernSSHApproval" verify-build | jq -er '.cdhash')
-          test -n "$expected_hash" && test "$actual_hash" = "$expected_hash"
+          test -n "$expected_hash"
+          test "$actual_hash" = "$expected_hash"
 
   check:
     runs-on: ubuntu-latest
