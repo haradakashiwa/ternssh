@@ -36,7 +36,7 @@ jobs:
             app="$RUNNER_TEMP/$arch/TernSSHApproval.app"
             mkdir -p "$app/Contents/MacOS"
             install -m 755 "$bin_dir/TernSSHApproval" "$app/Contents/MacOS/TernSSHApproval"
-            lipo -verify_arch "$arch" "$app/Contents/MacOS/TernSSHApproval"
+            lipo "$app/Contents/MacOS/TernSSHApproval" -verify_arch "$arch"
             install -m 644 Info.plist "$app/Contents/Info.plist"
             plutil -replace TernSSHTrustedOrigin -string https://approval.example "$app/Contents/Info.plist"
             codesign --force --sign - --options runtime --identifier dev.ternssh.CommandApproval "$app"
