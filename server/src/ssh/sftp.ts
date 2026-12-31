@@ -13,6 +13,8 @@ import {
   SSH_FXP_RMDIR,
   SSH_FXP_REALPATH,
   SSH_FXP_STAT,
+  SSH_FXP_LSTAT,
+  SSH_FXP_FSTAT,
   SSH_FXP_RENAME,
   SSH_FXP_STATUS,
   SSH_FXP_HANDLE,
@@ -43,6 +45,9 @@ export class SFTPClient {
   private sendData: ((data: Uint8Array) => void) | null = null;
   private debugFn: ((message: string) => void) | null = null;
   private debugEnabled: boolean = false;
+  private disposed = false;
+
+  constructor(private readonly maxPacketBytes?: number) {}
 
   setSendCallback(fn: (data: Uint8Array) => void): void {
     this.sendData = fn;
@@ -59,6 +64,7 @@ export class SFTPClient {
   }
 
   dispose(): void {
+    this.disposed = true;
     for (const [, req] of this.pendingRequests) {
       if (req.timeout) clearTimeout(req.timeout);
       req.reject(new Error('SFTP session closed'));
@@ -79,6 +85,9 @@ export class SFTPClient {
 
   // Feed incoming channel data into the SFTP receive buffer
   feed(data: Uint8Array): void {
+    if (this.maxPacketBytes && this.recvBuffer.length - this.recvOffset + data.length > this.maxPacketBytes + 4) {
+      throw new Error('SFTP receive buffer exceeded its limit');
+    }
     if (this.recvOffset >= this.recvBuffer.length) {
       this.recvBuffer = data;
       this.recvOffset = 0;
@@ -98,6 +107,9 @@ export class SFTPClient {
     this.debug(() => `[SFTP] processReceived: bufLen=${this.recvBuffer.length - this.recvOffset}`);
     while (this.recvBuffer.length - this.recvOffset >= 4) {
       const packetLen = readUint32(this.recvBuffer, this.recvOffset);
+      if (this.maxPacketBytes && (packetLen < 5 || packetLen > this.maxPacketBytes)) {
+        throw new Error('Invalid SFTP packet length');
+      }
       const totalLen = 4 + packetLen;
 
       this.debug(() => `[SFTP] Found packet: len=${packetLen}, total=${totalLen}, buf=${this.recvBuffer.length - this.recvOffset}`);
@@ -163,7 +175,7 @@ export class SFTPClient {
 
   private sendRequest(requestId: number, type: number, payload: Uint8Array): Promise<Uint8Array> {
     return new Promise((resolve, reject) => {
-      if (!this.sendData) {
+      if (this.disposed || !this.sendData) {
         reject(new Error('SFTP send callback not set'));
         return;
       }
@@ -181,12 +193,19 @@ export class SFTPClient {
       }, REQUEST_TIMEOUT_MS);
 
       this.pendingRequests.set(requestId, { requestId, type, resolve, reject, timeout });
-      this.sendData(packet);
+      try {
+        this.sendData(packet);
+      } catch (error) {
+        clearTimeout(timeout);
+        this.pendingRequests.delete(requestId);
+        reject(error);
+      }
     });
   }
 
   // Wait for init/version exchange
   async waitForVersion(): Promise<number> {
+    if (this.disposed) throw new Error('SFTP session closed');
     this.debug(() => `[SFTP] waitForVersion: pending=${this.pendingRequests.size}`);
 
     const data = await new Promise<Uint8Array>((resolve, reject) => {
@@ -261,12 +280,15 @@ export class SFTPClient {
   }
 
   // SSH_FXP_CLOSE
-  async closeHandle(handle: Uint8Array): Promise<void> {
+  async closeHandle(handle: Uint8Array, requireAcknowledgement = false): Promise<void> {
     const reqId = this.nextRequestId();
     const payload = new Uint8Array(4 + handle.length);
     writeUint32(payload, 0, handle.length);
     payload.set(handle, 4);
-    await this.sendRequest(reqId, SSH_FXP_CLOSE, payload);
+    const response = await this.sendRequest(reqId, SSH_FXP_CLOSE, payload);
+    if (requireAcknowledgement && (response.length < 9 || response[0] !== SSH_FXP_STATUS || readUint32(response, 5) !== 0)) {
+      throw new Error('SFTP close was not acknowledged');
+    }
   }
 
   // SSH_FXP_STAT
@@ -278,18 +300,26 @@ export class SFTPClient {
     return this.sendRequest(reqId, SSH_FXP_STAT, payload);
   }
 
+  async lstat(path: string): Promise<Uint8Array> {
+    return this.sendRequest(this.nextRequestId(), SSH_FXP_LSTAT, encodeString(path));
+  }
+
+  async fstat(handle: Uint8Array): Promise<Uint8Array> {
+    return this.sendRequest(this.nextRequestId(), SSH_FXP_FSTAT, encodeString(handle));
+  }
+
   // SSH_FXP_OPEN
-  async openFile(path: string, flags: number): Promise<Uint8Array> {
+  async openFile(path: string, flags: number, permissions?: number): Promise<Uint8Array> {
     const reqId = this.nextRequestId();
     const pathBytes = encodeString(path);
-    // pflags(4) + attrs(4 for flags=0)
-    const payload = new Uint8Array(pathBytes.length + 4 + 4);
+    const payload = new Uint8Array(pathBytes.length + 8 + (permissions === undefined ? 0 : 4));
     let offset = 0;
     payload.set(pathBytes, offset);
     offset += pathBytes.length;
     writeUint32(payload, offset, flags);
     offset += 4;
-    writeUint32(payload, offset, 0); // no attributes
+    writeUint32(payload, offset, permissions === undefined ? 0 : SSH_FILEXFER_ATTR_PERMISSIONS);
+    if (permissions !== undefined) writeUint32(payload, offset + 4, permissions);
     return this.sendRequest(reqId, SSH_FXP_OPEN, payload);
   }
 

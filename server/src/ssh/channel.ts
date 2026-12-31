@@ -129,6 +129,18 @@ export class SSHChannel {
     return payload;
   }
 
+  buildTerminateRequest(): Uint8Array {
+    const requestType = encodeString('signal');
+    const signal = encodeString('TERM');
+    const payload = new Uint8Array(6 + requestType.length + signal.length);
+    payload[0] = SSH_MSG_CHANNEL_REQUEST;
+    writeUint32(payload, 1, this.remoteChannelID);
+    payload.set(requestType, 5);
+    // RFC 4254 signal requests use want_reply=false.
+    payload.set(signal, 6 + requestType.length);
+    return payload;
+  }
+
   buildSubsystemRequest(subsystem: string): Uint8Array {
     const name = encodeString(subsystem);
     const payload = new Uint8Array(1 + 4 + SUBSYSTEM_FIELD.length + 1 + name.length);

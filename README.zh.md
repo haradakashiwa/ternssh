@@ -84,9 +84,16 @@ docker compose up -d --build
 codex mcp add ternssh --url https://your-ternssh.example/mcp --bearer-token-env-var TERNSSH_MCP_TOKEN
 ```
 
-`list_authorized_servers` 返回本次已确认服务器的标识和显示名。更换 SSH 地址、端口或登录账号后需要重新确认授权。客户端令牌可在卡片设置中撤销。
+**升级后已有配对仍为只读。** 默认只能通过 `list_authorized_servers` 查询已确认服务器的标识和显示名。每个客户端应使用独立令牌，可在卡片设置中单独撤销。
 
-升级已有实例时需要应用 D1 迁移 `0010_mcp_access.sql`。远程客户端应通过 HTTPS 访问 `/mcp`。若 Cloudflare Access 等上游代理也保护 `/mcp`，客户端除了发送 TernSSH MCP 令牌，还需要通过代理的身份验证。
+需要操作时，先在网页终端核验 SSH 主机指纹，在名单中为目标服务器勾选 SSH 操作并确认，再勾选「允许此新配对执行 SSH 操作」创建新令牌。所有操作令牌共享当前和后续明确开启操作的服务器。地址、端口、登录账号、连接方式或可信指纹变化后，原授权失效。遇到指纹不匹配时，应通过独立渠道核验指纹，在网页终端确认后重新授权。
+
+- [固定诊断、长任务和输出续读](docs/mcp-job-output.md)支持按 stdout 或 stderr 查看末尾、查询状态和取消任务。
+- [文件传输](docs/mcp-file-transfers.md)使用同一配对和本机 Node.js 工具，在 SSH 账户的专用目录上传、下载和替换文件。
+- [Linux 隔离工作目录](docs/mcp-workspace.md)需要按主机单独开启，运行环境不满足要求时拒绝执行。
+- [自定义主机命令](docs/mcp-command-batches.md)需要在 Mac 上逐批核对原文并通过 Touch ID 签名。实例未配置审批公钥指纹时，默认禁止执行。
+
+升级前备份 D1，按顺序执行尚未应用的迁移至 `0017_mcp_workspace_leases.sql`。若迁移中断，先核对迁移记录和备份，在副本上验证恢复，避免重复执行已成功的迁移。回滚前先取消任务并核对远端结果、结束授权、撤销操作令牌、移除审批指纹，保留升级后的数据库。详见[升级与回滚说明](docs/mcp-operations.md#upgrade-and-rollback)。远程客户端应通过 HTTPS 访问 `/mcp`。若 Cloudflare Access 等上游代理也保护 `/mcp`，客户端除了发送 TernSSH MCP 令牌，还需要通过代理的身份验证。
 
 ## 桌面客户端
 

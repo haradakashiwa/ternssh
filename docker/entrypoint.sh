@@ -9,6 +9,13 @@ mkdir -p /app/.wrangler
 {
   [ -n "${ACCESS_TEAM_DOMAIN:-}" ] && printf 'ACCESS_TEAM_DOMAIN=%s\n' "$ACCESS_TEAM_DOMAIN"
   [ -n "${ACCESS_AUD:-}" ] && printf 'ACCESS_AUD=%s\n' "$ACCESS_AUD"
+  if [ -n "${TERNSSH_APPROVER_SHA256:-}" ]; then
+    if ! node -e 'process.exit(/^[0-9a-f]{64}$/.test(process.env.TERNSSH_APPROVER_SHA256) ? 0 : 1)'; then
+      echo "Invalid TERNSSH_APPROVER_SHA256" >&2
+      exit 1
+    fi
+    printf 'TERNSSH_APPROVER_SHA256=%s\n' "$TERNSSH_APPROVER_SHA256"
+  fi
 } > /app/.dev.vars
 
 echo "Applying D1 migrations (local)..."

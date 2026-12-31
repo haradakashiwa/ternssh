@@ -55,6 +55,8 @@ import { SSHAESCTRCipher, SSHAESGCMCipher, SSHHMAC } from './crypto';
 import { SSHAuth } from './auth';
 import { SSHChannel, type ChannelDataChunk } from './channel';
 import { SFTPHandler } from './sftp-handler';
+import type { SFTPClient } from './sftp';
+import { SshOperationError } from './errors';
 import { concat, encodeString, encodeUint32, readUint32 } from './utils';
 import { ExecResult } from '../lib/server-status';
 import { extractAndStripOsc7, stripShellSetupEcho, SHELL_CWD_SETUP } from '../lib/terminal-cwd';
@@ -65,11 +67,33 @@ interface PendingExec {
   command: string;
   stdout: Uint8Array[];
   stderr: Uint8Array[];
-  execSent: boolean;
-  finished: boolean;
+  dispatchStarted: boolean;
+  eof: boolean;
+  exitCode: number | null;
+  signal: string | null;
+  beforeDispatch?: () => Promise<void>;
+  onOutput?: (stream: 'stdout' | 'stderr', bytes: Uint8Array) => void;
+  outputLimit: number;
+  outputBytes: number;
   resolve: (result: ExecResult) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+}
+
+export class ExecCompletionError extends Error {
+  constructor(
+    message: string,
+    readonly stdout: string,
+    readonly stderr: string,
+    readonly exitCode: number | null,
+    readonly signal: string | null,
+    readonly timedOut: boolean = false,
+    readonly outputTruncated: boolean = false,
+    readonly outputEnded: boolean = false,
+  ) {
+    super(message);
+    this.name = 'ExecCompletionError';
+  }
 }
 
 const LOCAL_WINDOW_ADJUST_THRESHOLD = 512 * 1024;
@@ -80,11 +104,22 @@ interface SftpWebSocketState {
   taskQueue: Promise<void>;
 }
 
+type SftpPeer = WebSocket | { onControl(message: { type: string }): void; close(): void };
+interface SessionHooks {
+  hostKeyChanged?: (expected: string) => Promise<void>;
+  beforeCredentials?: () => Promise<void>;
+  authenticated?: (verifiedFingerprint: string) => void;
+  closed?: (failure: 'host_key' | 'authentication' | 'connection') => void;
+}
+
 export class SSHSession {
   private readonly textEncoder = new TextEncoder();
   private readonly textDecoder = new TextDecoder();
-  private ws: WebSocket;
-  private sftpConnections = new Map<WebSocket, SftpWebSocketState>();
+  private ws: Pick<WebSocket, 'send' | 'close'>;
+  private verifiedFingerprint: string | null = null;
+  private credentialsSent = false;
+  private failure: 'host_key' | 'authentication' | 'connection' = 'connection';
+  private sftpConnections = new Map<SftpPeer, SftpWebSocketState>();
   private socket: any;
   private config: SSHConnectionConfig;
   private sftpAttachUrl?: string;
@@ -149,13 +184,14 @@ export class SSHSession {
   private debugMode: boolean = false;
 
   constructor(
-    ws: WebSocket,
+    ws: Pick<WebSocket, 'send' | 'close'>,
     socket: any,
     config: SSHConnectionConfig,
     debugMode: boolean = false,
     sftpAttachUrl?: string,
     execOnly: boolean = false,
     private readonly requestHostTrust?: (fingerprint: string, algorithm: string) => Promise<string>,
+    private readonly hooks: SessionHooks = {},
   ) {
     this.ws = ws;
     this.socket = socket;
@@ -206,13 +242,19 @@ export class SSHSession {
     return this.state === 'ready';
   }
 
-  async execCommand(command: string, timeoutMs = 15000): Promise<ExecResult> {
+  async requestExecTermination(): Promise<void> {
+    const pending = this.pendingExec;
+    if (pending?.dispatchStarted) await this.sendEncrypted(pending.channel.buildTerminateRequest());
+  }
+
+  async execCommand(command: string, timeoutMs = 15000, beforeDispatch?: () => Promise<void>,
+                    outputLimit = Number.POSITIVE_INFINITY, onOutput?: PendingExec['onOutput']): Promise<ExecResult> {
     if (!this.execOnly) {
       return Promise.reject(new Error('Exec 命令仅支持 exec-only 会话'));
     }
 
     const result = this.execChain.then(() =>
-      this.runExecViaChannel(command, timeoutMs),
+      this.runExecViaChannel(command, timeoutMs, beforeDispatch, outputLimit, onOutput),
     );
     this.execChain = result.then(
       () => {},
@@ -221,7 +263,8 @@ export class SSHSession {
     return result;
   }
 
-  private runExecViaChannel(command: string, timeoutMs: number): Promise<ExecResult> {
+  private runExecViaChannel(command: string, timeoutMs: number, beforeDispatch: (() => Promise<void>) | undefined,
+                            outputLimit: number, onOutput?: PendingExec['onOutput']): Promise<ExecResult> {
     if (this.state !== 'ready') {
       return Promise.reject(new Error('SSH 连接未就绪'));
     }
@@ -234,7 +277,13 @@ export class SSHSession {
       const channel = new SSHChannel();
       this.channels.set(channelID, channel);
       const timer = setTimeout(() => {
-        this.failExec(new Error('命令执行超时'));
+        if (this.pendingExec?.channelID !== channelID) return;
+        if (!this.pendingExec.dispatchStarted) {
+          this.failExec(new SshOperationError('Exec channel timed out before command dispatch', true));
+          this.close();
+          return;
+        }
+        this.finishExec('等待 SSH 命令结果超时', true);
       }, timeoutMs);
 
       this.pendingExec = {
@@ -243,15 +292,23 @@ export class SSHSession {
         command,
         stdout: [],
         stderr: [],
-        execSent: false,
-        finished: false,
+        dispatchStarted: false,
+        eof: false,
+        exitCode: null,
+        signal: null,
+        beforeDispatch,
+        onOutput,
+        outputLimit,
+        outputBytes: 0,
         resolve,
         reject,
         timer,
       };
 
       void this.sendEncrypted(channel.buildOpenSession(channelID)).catch((error) => {
-        this.failExec(error instanceof Error ? error : new Error(String(error)));
+        if (this.pendingExec?.channelID === channelID) {
+          this.failExec(error instanceof Error ? error : new Error(String(error)));
+        }
       });
     });
   }
@@ -267,65 +324,56 @@ export class SSHSession {
     return result;
   }
 
-  private finalizeExec(exitCode: number): void {
-    void this.completeExecAsync(exitCode);
-  }
-
-  private async completeExecAsync(exitCode: number): Promise<void> {
+  private takePendingExec(): PendingExec | null {
     const pending = this.pendingExec;
-    if (!pending || pending.finished) return;
-
-    pending.finished = true;
-    clearTimeout(pending.timer);
-    const channelID = pending.channelID;
-    const result = {
-      stdout: this.textDecoder.decode(this.concatChunks(pending.stdout)),
-      stderr: this.textDecoder.decode(this.concatChunks(pending.stderr)),
-      exitCode,
-    };
-
-    try {
-      await this.closeExecChannel(channelID);
-    } catch {
-      // ignore
-    }
-
+    if (!pending) return null;
     this.pendingExec = null;
-    pending.resolve(result);
+    clearTimeout(pending.timer);
+    this.channels.delete(pending.channelID);
+    if (pending.dispatchStarted && !pending.channel.isClosed()) {
+      // A peer's CLOSE only requires a CLOSE acknowledgement. Never block the result on its delivery.
+      void this.sendEncrypted(pending.channel.buildClose()).catch(() => {});
+    }
+    return pending;
   }
 
   private failExec(error: Error): void {
-    void this.failExecAsync(error);
+    this.takePendingExec()?.reject(error);
   }
 
-  private async failExecAsync(error: Error): Promise<void> {
+  private finishExec(interruption?: string, timedOut = false, outputTruncated = false): void {
+    const pending = this.takePendingExec();
+    if (!pending) return;
+    const { exitCode, signal } = pending;
+    const stdout = this.textDecoder.decode(this.concatChunks(pending.stdout));
+    const stderr = this.textDecoder.decode(this.concatChunks(pending.stderr));
+    if (exitCode !== null && !interruption) {
+      pending.resolve({ stdout, stderr, exitCode });
+      return;
+    }
+    let message = '未收到 SSH 命令退出状态，结果未知';
+    if (signal !== null) message = `SSH 命令因信号 ${signal} 终止`;
+    if (exitCode !== null) message = `SSH 命令退出码为 ${exitCode}，输出可能不完整`;
+    if (interruption) message = `${interruption}。${message}`;
+    const outputEnded = !outputTruncated && (!interruption || pending.eof);
+    pending.reject(new ExecCompletionError(message, stdout, stderr, exitCode, signal, timedOut, outputTruncated, outputEnded));
+  }
+
+  private collectExecOutput(stream: 'stdout' | 'stderr', data: Uint8Array): void {
     const pending = this.pendingExec;
-    if (!pending || pending.finished) return;
-
-    pending.finished = true;
-    clearTimeout(pending.timer);
-    const channelID = pending.channelID;
-
-    try {
-      await this.closeExecChannel(channelID);
-    } catch {
-      // ignore
+    if (!pending) return;
+    if (pending.onOutput) {
+      if (data.byteLength) pending.onOutput(stream, data);
+      return;
     }
-
-    this.pendingExec = null;
-    pending.reject(error);
-  }
-
-  private async closeExecChannel(channelID: number): Promise<void> {
-    const channel = this.channels.get(channelID);
-    if (!channel || channel.isClosed()) return;
-    try {
-      await this.sendEncrypted(channel.buildEof());
-      await this.sendEncrypted(channel.buildClose());
-    } catch {
-      // ignore
+    const remaining = pending.outputLimit - pending.outputBytes;
+    if (data.length > remaining) {
+      pending[stream].push(data.slice(0, remaining));
+      this.finishExec('SSH 命令输出超限', false, true);
+      return;
     }
-    this.channels.delete(channelID);
+    pending.outputBytes += data.length;
+    if (data.length) pending[stream].push(data);
   }
 
   private async startReading(): Promise<void> {
@@ -415,6 +463,7 @@ export class SSHSession {
       try {
         this.ws.send(JSON.stringify({ type: 'error', message: 'SSH 连接异常: ' + errMsg }));
       } catch (e) { this.sendDebug(() => `Send error to client failed: ${e instanceof Error ? e.message : e}`); }
+      if (this.execOnly) this.close();
     }
   }
 
@@ -873,6 +922,7 @@ export class SSHSession {
       this.hostSignatureAlgorithm = algorithm;
       this.sendDebug('Host key signature verification: PASS');
     } catch (error) {
+      this.failure = 'host_key';
       this.sendDebug(`Host signature verification failed: ${String(error)}`);
       try { this.ws.send(JSON.stringify({ type: 'error', code: 'ssh_host_signature_failed' })); } catch { /* closed */ }
       this.close();
@@ -880,7 +930,9 @@ export class SSHSession {
     }
 
     if (this.config.expectedFingerprint !== this.hostKeyFingerprint) {
+      this.failure = 'host_key';
       try {
+        if (this.config.expectedFingerprint) await this.hooks.hostKeyChanged?.(this.config.expectedFingerprint);
         if (this.requestHostTrust) {
           const token = await this.requestHostTrust(this.hostKeyFingerprint, algorithm);
           this.ws.send(JSON.stringify({
@@ -896,6 +948,7 @@ export class SSHSession {
       return;
     }
 
+    this.verifiedFingerprint = this.hostKeyFingerprint;
     if (!this.sessionID) {
       this.sessionID = H;
       this.sendDebug('Session ID set');
@@ -1158,21 +1211,34 @@ export class SSHSession {
       );
     }
 
+    await this.hooks.beforeCredentials?.();
+    if (this.state !== 'auth') return;
     const packet = await this.buildEncryptedPacket(authRequest);
     await this.writeSocket(packet);
+    this.credentialsSent = true;
   }
 
   private async handleAuthPacket(msgType: number, payload: Uint8Array): Promise<void> {
     switch (msgType) {
       case SSH_MSG_SERVICE_ACCEPT:
+        if (!this.verifiedFingerprint || this.verifiedFingerprint !== this.config.expectedFingerprint) {
+          this.failure = 'host_key';
+          this.close();
+          return;
+        }
         this.sendStatus('认证服务已接受，正在认证...');
         await this.authenticate();
         break;
 
       case SSH_MSG_USERAUTH_SUCCESS:
+        if (!this.credentialsSent || !this.verifiedFingerprint) {
+          this.close();
+          return;
+        }
         if (this.execOnly) {
           this.state = 'ready';
           this.startKeepalive();
+          this.hooks.authenticated?.(this.verifiedFingerprint);
         } else {
           this.sendAuthenticatedStatus();
           this.state = 'shell';
@@ -1182,6 +1248,7 @@ export class SSHSession {
         break;
 
       case SSH_MSG_USERAUTH_FAILURE: {
+        this.failure = 'authentication';
         if (this.config.authMethod === 'publickey') {
           this.sendAuthError('ssh_publickey_rejected');
         } else {
@@ -1219,6 +1286,7 @@ export class SSHSession {
           this.sendDebug(`CHANNEL_OPEN_CONFIRMATION for unknown channel ${channelID}`);
           return;
         }
+        if (this.pendingExec?.channelID === channelID && this.pendingExec.dispatchStarted) break;
         channel.handleOpenConfirmation(payload);
         this.sendDebug(`CHANNEL_OPEN_CONFIRMATION: channelID=${channelID}, remoteChannelID=${channel.getRemoteChannelID()}, isSFTP=${Boolean(this.findSftpConnectionByChannelID(channelID))}`);
 
@@ -1232,9 +1300,24 @@ export class SSHSession {
           const subsystemReq = channel.buildSubsystemRequest('sftp');
           await this.sendEncrypted(subsystemReq);
         } else if (this.pendingExec && channelID === this.pendingExec.channelID) {
-          const execReq = channel.buildExecRequest(this.pendingExec.command);
+          const pending = this.pendingExec;
+          if (pending.beforeDispatch) {
+            try {
+              await pending.beforeDispatch();
+            } catch (error) {
+              if (this.pendingExec === pending) {
+                this.failExec(error instanceof Error ? error : new Error('SSH authorization changed'));
+                this.close();
+              }
+              break;
+            }
+            if (this.pendingExec !== pending || this.state !== 'ready') break;
+          }
+          const execReq = channel.buildExecRequest(pending.command);
+          pending.dispatchStarted = true;
           await this.sendEncrypted(execReq);
-          this.pendingExec.execSent = true;
+          // A non-interactive job supplies no stdin. Programs that read it must see EOF.
+          if (pending.onOutput) await this.sendEncrypted(channel.buildEof());
         }
         break;
       }
@@ -1352,7 +1435,7 @@ export class SSHSession {
             this.queueLocalWindowAdjust(sftpData.length, channel);
           } else if (this.pendingExec && channelID === this.pendingExec.channelID) {
             const outputData = channel.handleChannelData(payload);
-            this.pendingExec.stdout.push(outputData);
+            this.collectExecOutput('stdout', outputData);
             this.queueLocalWindowAdjust(outputData.length, channel);
           }
         }
@@ -1379,13 +1462,11 @@ export class SSHSession {
           }
           this.queueLocalWindowAdjust(stderrData.length, channel);
         } else if (this.pendingExec && channelID === this.pendingExec.channelID) {
-          let offset = 1 + 4;
-          offset += 4;
-          const dataLen = readUint32(payload, offset);
-          offset += 4;
-          const stderrData = payload.subarray(offset, offset + dataLen);
-          this.pendingExec.stderr.push(stderrData);
-          this.queueLocalWindowAdjust(stderrData.length, channel);
+          const dataType = readUint32(payload, 5);
+          const dataLen = readUint32(payload, 9);
+          const data = payload.subarray(13, 13 + dataLen);
+          if (dataType === 1) this.collectExecOutput('stderr', data); // SSH_EXTENDED_DATA_STDERR
+          this.queueLocalWindowAdjust(data.length, channel);
         }
         break;
       }
@@ -1412,9 +1493,8 @@ export class SSHSession {
           this.sendStatus('会话已结束');
           this.close(true);
         } else if (this.pendingExec && channelID === this.pendingExec.channelID) {
-          if (!this.pendingExec.finished) {
-            this.finalizeExec(0);
-          }
+          this.pendingExec.eof = true;
+          if (this.pendingExec.exitCode !== null || this.pendingExec.signal !== null) this.finishExec();
         } else {
           // Other channel (SFTP etc.) EOF - don't close connection
           this.sendDebug(`Non-shell channel EOF: channelID=${channelID}`);
@@ -1431,11 +1511,7 @@ export class SSHSession {
           this.sendStatus('会话已结束');
           this.close(true);
         } else if (this.pendingExec && channelID === this.pendingExec.channelID) {
-          if (!this.pendingExec.finished) {
-            this.finalizeExec(0);
-          } else {
-            this.channels.delete(channelID);
-          }
+          this.finishExec();
         } else {
           const sftpConnection = this.findSftpConnectionByChannelID(channelID);
           if (sftpConnection) {
@@ -1459,13 +1535,20 @@ export class SSHSession {
         offset += typeLen;
 
         if (this.pendingExec && recipientChannel === this.pendingExec.channelID) {
-          if (requestType === 'exit-status') {
-            offset += 1;
-            const exitCode = readUint32(payload, offset);
-            this.finalizeExec(exitCode);
-          } else if (requestType === 'exit-signal') {
-            this.finalizeExec(128);
+          const pending = this.pendingExec;
+          if (!pending.dispatchStarted || pending.exitCode !== null || pending.signal !== null) break;
+          offset += 1; // want_reply
+          if (requestType === 'exit-status' && offset + 4 === payload.length) {
+            pending.exitCode = readUint32(payload, offset);
+          } else if (requestType === 'exit-signal' && offset + 4 <= payload.length) {
+            const length = readUint32(payload, offset);
+            offset += 4;
+            if (length > 0 && length <= 64 && offset + length <= payload.length) {
+              const name = this.textDecoder.decode(payload.subarray(offset, offset + length));
+              if (/^[a-zA-Z0-9@._-]+$/.test(name)) pending.signal = name;
+            }
           }
+          if (pending.eof && (pending.exitCode !== null || pending.signal !== null)) this.finishExec();
         }
         break;
       }
@@ -1622,7 +1705,35 @@ export class SSHSession {
     }
   }
 
-  private async openSFTPChannel(ws: WebSocket): Promise<void> {
+  async openSftpClient(): Promise<SFTPClient> {
+    if (!this.execOnly || !this.isSSHReady() || !this.verifiedFingerprint ||
+        this.verifiedFingerprint !== this.config.expectedFingerprint) {
+      throw new Error('A pinned, authenticated SSH connection is required');
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new SshOperationError('SFTP initialization timed out', true)), 15000);
+      const peer: SftpPeer = {
+        onControl: (message) => {
+          if (message.type === 'sftp_ready') {
+            clearTimeout(timer);
+            const client = this.getSftpState(peer)?.handler?.getReadyV3Client();
+            if (client) resolve(client);
+            else reject(new Error('SFTP v3 is required'));
+          } else if (message.type === 'sftp_error' || message.type === 'sftp_reset') {
+            clearTimeout(timer);
+            reject(new Error('SFTP initialization failed'));
+          }
+        },
+        close: () => {
+          clearTimeout(timer);
+          reject(new Error('SSH connection closed'));
+        },
+      };
+      void this.openSFTPChannel(peer).catch(peer.close);
+    });
+  }
+
+  private async openSFTPChannel(ws: SftpPeer): Promise<void> {
     const state = this.getOrCreateSftpState(ws);
 
     if (state.handler?.isReady()) {
@@ -1658,6 +1769,7 @@ export class SSHSession {
       },
       this.debugMode,
       () => this.finalizeSftpHandler(ws),
+      'onControl' in ws ? 128 * 1024 : undefined,
     );
 
     const openMsg = sftpChannel.buildOpenSession(channelID);
@@ -1682,7 +1794,7 @@ export class SSHSession {
     });
   }
 
-  private getOrCreateSftpState(ws: WebSocket): SftpWebSocketState {
+  private getOrCreateSftpState(ws: SftpPeer): SftpWebSocketState {
     const existing = this.sftpConnections.get(ws);
     if (existing) return existing;
 
@@ -1694,13 +1806,13 @@ export class SSHSession {
     return created;
   }
 
-  private getSftpState(ws: WebSocket): SftpWebSocketState | undefined {
+  private getSftpState(ws: SftpPeer): SftpWebSocketState | undefined {
     return this.sftpConnections.get(ws);
   }
 
   private findSftpConnectionByChannelID(
     channelID: number,
-  ): { ws: WebSocket; state: SftpWebSocketState; handler: SFTPHandler } | null {
+  ): { ws: SftpPeer; state: SftpWebSocketState; handler: SFTPHandler } | null {
     for (const [ws, state] of this.sftpConnections) {
       if (state.handler?.getChannelID() === channelID) {
         return { ws, state, handler: state.handler };
@@ -1709,11 +1821,15 @@ export class SSHSession {
     return null;
   }
 
-  private sendSFTPErrorTo(ws: WebSocket, operation: string, message: string): void {
+  private sendSFTPErrorTo(ws: SftpPeer, operation: string, message: string): void {
     this.sendSFTPJSONTo(ws, { type: 'sftp_error', operation, message });
   }
 
-  private sendSFTPJSONTo(ws: WebSocket, msg: any): void {
+  private sendSFTPJSONTo(ws: SftpPeer, msg: any): void {
+    if ('onControl' in ws) {
+      ws.onControl(msg);
+      return;
+    }
     const payload = JSON.stringify(msg);
     try {
       ws.send(payload);
@@ -1722,7 +1838,8 @@ export class SSHSession {
     }
   }
 
-  private sendSFTPBinaryTo(ws: WebSocket, data: Uint8Array): void {
+  private sendSFTPBinaryTo(ws: SftpPeer, data: Uint8Array): void {
+    if ('onControl' in ws) return;
     try {
       ws.send(data);
     } catch {
@@ -1730,7 +1847,7 @@ export class SSHSession {
     }
   }
 
-  private closeSFTPChannel(ws: WebSocket): void {
+  private closeSFTPChannel(ws: SftpPeer): void {
     const state = this.sftpConnections.get(ws);
     if (!state?.handler) return;
 
@@ -1746,7 +1863,7 @@ export class SSHSession {
     this.finalizeSftpHandler(ws);
   }
 
-  private finalizeSftpHandler(ws: WebSocket): void {
+  private finalizeSftpHandler(ws: SftpPeer): void {
     const state = this.sftpConnections.get(ws);
     if (!state?.handler) return;
 
@@ -1984,6 +2101,9 @@ export class SSHSession {
   }
 
   close(normal: boolean = false): void {
+    this.hooks.closed?.(this.failure);
+    this.verifiedFingerprint = null;
+    this.credentialsSent = false;
     this.state = 'connecting';
     this.hybridKexState = null;
     if (this.keepaliveInterval) {
@@ -2006,7 +2126,9 @@ export class SSHSession {
       try { ws.close(normal ? 1000 : 1011); } catch (e) { this.sendDebug(() => `Close SFTP ws: ${e instanceof Error ? e.message : e}`); }
     }
     this.sftpConnections.clear();
-    if (this.pendingExec) {
+    if (this.pendingExec?.dispatchStarted) {
+      this.finishExec('SSH 会话已关闭');
+    } else if (this.pendingExec) {
       this.failExec(new Error('SSH 会话已关闭'));
     }
     this.channels.clear();

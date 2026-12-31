@@ -1,15 +1,9 @@
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
-import { getAuthMode } from "../auth/identity";
-import { authenticateMcpToken, listMcpAuthorizedServers } from "../db/mcp-access";
+import { type McpEnvironment, requireMcpToken } from "./mcp-auth";
+import { callTool, catalog } from "./mcp-tools";
 
 const supportedVersions = ["2025-11-25", "2025-06-18", "2025-03-26"];
-const listServers = {
-  name: "list_authorized_servers",
-  description: "List the servers currently selected and confirmed in the ternssh workspace.",
-  inputSchema: { type: "object", properties: {}, additionalProperties: false },
-  annotations: { readOnlyHint: true, openWorldHint: false },
-};
 
 function object(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -19,29 +13,8 @@ function rpcError(id: string | number | null, code: number, message: string, sta
   return Response.json({ jsonrpc: "2.0", id, error: { code, message } }, { status });
 }
 
-function unauthorized() {
-  return new Response(null, {
-    status: 401,
-    headers: { "WWW-Authenticate": 'Bearer realm="ternssh-mcp"' },
-  });
-}
-
-export const mcpRoutes = new Hono<{ Bindings: Env; Variables: { token: string } }>();
-
-mcpRoutes.use("*", async (c, next) => {
-  c.header("Cache-Control", "no-store");
-  c.header("X-Robots-Tag", "noindex, nofollow, noarchive");
-  const origin = c.req.header("Origin");
-  if (origin !== undefined && origin !== new URL(c.req.url).origin) {
-    return c.body(null, 403);
-  }
-  const match = /^Bearer (tmcp_[A-Za-z0-9_-]{43})$/i.exec(c.req.header("Authorization") ?? "");
-  if (!match) return unauthorized();
-  if (await getAuthMode(c.env) === "onboarding") return c.body(null, 403);
-  if (!(await authenticateMcpToken(c.env.DB, match[1]))) return unauthorized();
-  c.set("token", match[1]);
-  return next();
-});
+export const mcpRoutes = new Hono<McpEnvironment>();
+mcpRoutes.use("*", requireMcpToken);
 
 mcpRoutes.post("/", bodyLimit({ maxSize: 16 * 1024, onError: (c) => c.body(null, 413) }), async (c) => {
   if (c.req.header("Content-Type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
@@ -89,17 +62,9 @@ mcpRoutes.post("/", bodyLimit({ maxSize: 16 * 1024, onError: (c) => c.body(null,
     case "ping":
       return result({});
     case "tools/list":
-      return result({ tools: [listServers] });
-    case "tools/call": {
-      if (params?.name !== listServers.name) return rpcError(id, -32602, "Unknown tool");
-      const args = params.arguments;
-      if (args !== undefined && (!object(args) || Object.keys(args).length > 0)) {
-        return rpcError(id, -32602, "This tool takes no arguments");
-      }
-      const servers = await listMcpAuthorizedServers(c.env.DB, c.get("token"));
-      if (!servers) return unauthorized();
-      return result({ content: [{ type: "text", text: JSON.stringify({ servers }) }] });
-    }
+      return result({ tools: c.get("operations") ? catalog : catalog.filter(tool => tool.name === "list_authorized_servers") });
+    case "tools/call":
+      return callTool(c, id, params?.name, params?.arguments);
     default:
       return rpcError(id, -32601, "Method not found");
   }

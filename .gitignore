@@ -9,3 +9,4 @@ dist/
 wrangler.production.jsonc
 .DS_Store
 cloudflare-template/
+tools/macos-approval/.build/

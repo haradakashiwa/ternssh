@@ -1,4 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
+import { McpCommandJob } from "./mcp-command-job";
+import { McpBatchRunner } from "./mcp-batch-runner";
+import { McpBatchExpiry } from "./mcp-batch-expiry";
 import { getServer } from "../db/servers";
 import { loadSSHConnectionConfig } from "../lib/ssh-connection-config";
 import {
@@ -48,6 +51,9 @@ interface StatusPushPayload {
 }
 
 export class SshSession extends DurableObject<Env> {
+  private readonly commandJob = new McpCommandJob(this.ctx, this.env);
+  private readonly batchRunner = new McpBatchRunner(this.ctx, this.env);
+  private readonly batchExpiry = new McpBatchExpiry(this.ctx, this.env);
   private sshSession: SSHSession | null = null;
   private statusSession: SSHSession | null = null;
   private terminalWs: WebSocket | null = null;
@@ -73,6 +79,10 @@ export class SshSession extends DurableObject<Env> {
   private statusPushInFlight: Promise<void> | null = null;
 
   async fetch(request: Request): Promise<Response> {
+    const origin = new URL(request.url).origin;
+    if (origin === "https://mcp-expiry.internal") return this.batchExpiry.fetch(request);
+    if (origin === "https://mcp-batch.internal") return this.batchRunner.fetch(request);
+    if (origin === "https://mcp-job.internal") return this.commandJob.fetch(request);
     const parsed = parseRequestUrl(request.url);
     if (!parsed) {
       return new Response("Invalid session URL", { status: 400 });
@@ -165,17 +175,20 @@ export class SshSession extends DurableObject<Env> {
     const result = await this.env.DB.prepare(
       `UPDATE servers SET host_fingerprint = ?
        WHERE id = ? AND user_id = ? AND host = ? AND port = ?
-         AND connection_type = ? AND host_fingerprint IS ?`,
+         AND connection_type = ? AND host_fingerprint IS ? RETURNING id`,
     ).bind(challenge.fingerprint, session.server_id, session.user_id, challenge.host,
-      challenge.port, challenge.connectionType, challenge.previous).run();
+      challenge.port, challenge.connectionType, challenge.previous).first();
     // Compare-and-set prevents stale challenges and duplicate submissions from overwriting trust.
-    if (result.meta.changes !== 1) {
+    if (!result) {
       return Response.json({ error: "Server or trusted host key changed. Reconnect and check again." }, { status: 409 });
     }
     return Response.json({ ok: true });
   }
 
   async alarm(): Promise<void> {
+    if (await this.batchExpiry.alarm()) return;
+    if (await this.batchRunner.alarm()) return;
+    if (await this.commandJob.alarm()) return;
     if (this.statusSubscriptions.size === 0) {
       await this.ctx.storage.deleteAlarm();
       return;

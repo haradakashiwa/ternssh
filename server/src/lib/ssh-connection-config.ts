@@ -4,8 +4,11 @@ import { parsePrivateKeyCredential } from "../lib/private-key-credential";
 import type { ServerRecord } from "../types";
 import type { SSHConnectionConfig } from "../ssh/types";
 
+export type SSHConnectionRecord = Pick<ServerRecord,
+  "host" | "port" | "username" | "auth_type" | "connection_type" | "host_fingerprint">;
+
 export function buildSSHConnectionConfig(
-  serverRecord: ServerRecord,
+  serverRecord: SSHConnectionRecord,
   credential: string,
   tunnelCredential: string | null = null,
 ): SSHConnectionConfig {

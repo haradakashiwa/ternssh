@@ -1,4 +1,6 @@
 import { Hono } from "hono";
+import { registerApprovalKey } from "../db/mcp-batch-approvals";
+import { OperationError } from "../db/mcp-operations";
 import { bodyLimit } from "hono/body-limit";
 import {
   endMcpAuthorization,
@@ -46,13 +48,17 @@ function parseSelection(value: unknown): McpSelection[] | null {
   const servers: McpSelection[] = [];
   for (const entry of value) {
     if (!isObject(entry)) return null;
-    const { id, identityVersion } = entry;
+    const { id, identityVersion, operations, workspaceShell } = entry;
     if (typeof id !== "string" || !id.length || id.length > 128 || seen.has(id) ||
-        typeof identityVersion !== "string" || !/^[a-f0-9]{32}$/.test(identityVersion)) {
+        typeof identityVersion !== "string" || !/^[a-f0-9]{32}$/.test(identityVersion) ||
+        (operations !== undefined && typeof operations !== "boolean") ||
+        (workspaceShell === true && operations !== true) ||
+        (workspaceShell !== undefined && typeof workspaceShell !== "boolean")) {
       return null;
     }
     seen.add(id);
-    servers.push({ id, identityVersion });
+    servers.push({ id, identityVersion, ...(operations === true && { operations: true }),
+      ...(workspaceShell === true && { workspaceShell: true }) });
   }
   return servers;
 }
@@ -77,10 +83,11 @@ mcpAccessRoutes.delete("/authorization", async (c) => {
 
 mcpAccessRoutes.post("/tokens", async (c) => {
   const body: unknown = await c.req.json().catch(() => null);
-  if (!isObject(body) || Object.keys(body).length !== 0) {
-    return c.json({ error: "Expected an empty JSON object" }, 400);
+  if (!isObject(body) || Object.keys(body).some(key => key !== "operations") ||
+      (body.operations !== undefined && typeof body.operations !== "boolean")) {
+    return c.json({ error: "Expected an optional boolean operations flag" }, 400);
   }
-  return c.json(await issueMcpToken(c.env.DB, c.get("user").id), 201);
+  return c.json(await issueMcpToken(c.env.DB, c.get("user").id, body.operations === true), 201);
 });
 
 mcpAccessRoutes.delete("/tokens/:id", async (c) => {
@@ -88,4 +95,18 @@ mcpAccessRoutes.delete("/tokens/:id", async (c) => {
     return c.json({ error: "Pairing not found" }, 404);
   }
   return c.json({ ok: true });
+});
+
+mcpAccessRoutes.post("/tokens/:id/approval-key", async (c) => {
+  const value: unknown = await c.req.json().catch(() => null);
+  if (!isObject(value) || Object.keys(value).length !== 1 || typeof value.publicKeySpki !== "string") {
+    return c.json({ error: "Expected an approval public key" }, 400);
+  }
+  try {
+    const result = await registerApprovalKey(c.env.DB, c.get("user").id, c.req.param("id"), value.publicKeySpki, c.env.TERNSSH_APPROVER_SHA256);
+    return c.json(result, 201);
+  } catch (error) {
+    if (error instanceof OperationError) return c.json({ error: error.message }, error.status);
+    return c.json({ error: "Approval key registration unavailable" }, 503);
+  }
 });

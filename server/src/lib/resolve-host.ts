@@ -69,13 +69,14 @@ function formatConnectHostname(address: string): string {
   return address.includes(":") ? `[${address}]` : address;
 }
 
-async function queryDoh(name: string, type: "A" | "AAAA"): Promise<string | null> {
+async function queryDoh(name: string, type: "A" | "AAAA", signal?: AbortSignal): Promise<string | null> {
   const url = new URL(DOH_URL);
   url.searchParams.set("name", name);
   url.searchParams.set("type", type);
 
   const response = await fetch(url.toString(), {
     headers: { Accept: "application/dns-json" },
+    signal,
   });
   if (!response.ok) {
     throw new Error(`DNS 查询失败 (${response.status})`);
@@ -87,11 +88,12 @@ async function queryDoh(name: string, type: "A" | "AAAA"): Promise<string | null
   }
 
   const typeCode = type === "A" ? 1 : 28;
-  const record = body.Answer.find((answer) => answer.type === typeCode);
+  const record = body.Answer.find((answer) => answer.type === typeCode && typeof answer.data === "string" &&
+    (type === "A" ? isIPv4(answer.data) : isIPv6(answer.data)));
   return record?.data ?? null;
 }
 
-export async function resolveHostAddress(host: string): Promise<string> {
+export async function resolveHostAddress(host: string, signal?: AbortSignal): Promise<string> {
   const normalized = stripBrackets(host);
   if (!normalized) {
     throw new Error("主机名为空");
@@ -105,34 +107,54 @@ export async function resolveHostAddress(host: string): Promise<string> {
     throw new Error("无效的主机名");
   }
 
-  const ipv4 = await queryDoh(normalized, "A");
+  const ipv4 = await queryDoh(normalized, "A", signal);
   if (ipv4) return ipv4;
 
-  const ipv6 = await queryDoh(normalized, "AAAA");
+  const ipv6 = await queryDoh(normalized, "AAAA", signal);
   if (ipv6) return ipv6;
 
   throw new Error(`无法解析域名: ${normalized}`);
 }
 
 /** Opens the byte stream an SSH session runs over: direct TCP, or a Cloudflare Tunnel. */
-export async function connectToServer(config: SSHConnectionConfig) {
+export async function connectToServer(config: SSHConnectionConfig, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   if (config.tunnel) {
     const hostname = stripBrackets(config.host);
     if (!isValidDomainName(hostname)) {
       throw new Error("Cloudflare Tunnel 连接需要填写隧道的主机名（域名）");
     }
-    return connectThroughTunnel(hostname, config.tunnel.accessToken);
+    return connectThroughTunnel(hostname, config.tunnel.accessToken, signal);
   }
-  return connectToHost(config.host, config.port);
+  return connectToHost(config.host, config.port, signal);
 }
 
-export async function connectToHost(host: string, port: number) {
+export async function connectToHost(host: string, port: number, signal?: AbortSignal) {
   const { connect } = await import("cloudflare:sockets");
-  const address = await resolveHostAddress(host);
+  const address = await resolveHostAddress(host, signal);
+  signal?.throwIfAborted();
   const socket = connect({
     hostname: formatConnectHostname(address),
     port,
   });
-  await socket.opened;
-  return socket;
+  let abort: (() => void) | undefined;
+  try {
+    if (signal) {
+      await new Promise<void>((resolve, reject) => {
+        abort = () => reject(signal.reason);
+        signal.addEventListener("abort", abort, { once: true });
+        socket.opened.then(() => resolve(), reject);
+        if (signal.aborted) abort();
+      });
+      signal.throwIfAborted();
+    } else {
+      await socket.opened;
+    }
+    return socket;
+  } catch (error) {
+    void socket.close().catch(() => {});
+    throw error;
+  } finally {
+    if (abort) signal?.removeEventListener("abort", abort);
+  }
 }
